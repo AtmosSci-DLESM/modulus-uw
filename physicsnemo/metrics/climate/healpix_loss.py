@@ -134,6 +134,101 @@ class WeightedMSE(th.nn.MSELoss):
         else:
             return d
 
+
+class WeightedMSEPrecipPower(WeightedMSE):
+    """``WeightedMSE`` with the precipitation channel's squared error weighted by rain rate.
+
+    Each point of the precipitation channel is weighted by
+    ``max(min_weight, (P / ref_precip) ** exponent)``, where ``P`` is the target
+    precipitation in physical units (``max(0, t * std + mean)``). Heavy rain then
+    counts more than drizzle, while the error itself stays in linear space.
+
+    This is the log-space weight ``exp(b * t_log)`` of a log1p-normalized
+    precipitation target written for a linearly normalized one: with
+    ``t_log = (log1p(P / eps) - mu) / sigma`` it grows like ``P ** (b / sigma)``,
+    so ``exponent = b / sigma``. Exponentiating a linearly normalized target
+    instead would overflow for heavy rain.
+
+    The weight depends only on the target, so no gradient flows through it.
+    Under ``AdaptiveLossWeights`` the channel's mean weight is divided out with
+    the rest of its loss scale, so the channel keeps its relative weight and
+    only the split between wet and dry points changes.
+    """
+
+    def __init__(
+        self,
+        weights: Sequence = [],
+        scaling=None,
+        precip_var: str = "tp-6h",
+        exponent: float = 0.44,
+        ref_precip: float = 1.9e-5,
+        min_weight: float = 0.15,
+    ):
+        """
+        Parameters
+        ----------
+        weights: Sequence
+            Per-channel loss weights, in model output order (as ``WeightedMSE``)
+        scaling: Mapping
+            Normalization statistics by variable name; ``scaling[precip_var]``
+            needs ``mean`` and ``std`` to recover physical precipitation
+        precip_var: str
+            Name of the precipitation output channel
+        exponent: float
+            Power of the rain-rate weight
+        ref_precip: float
+            Precipitation (physical units) at which the weight is 1
+        min_weight: float
+            Lower bound on the weight, reached at dry and trace points
+        """
+        super().__init__(weights)
+        if scaling is None or precip_var not in scaling:
+            raise ValueError(f"scaling must give mean and std for {precip_var!r}")
+        self.precip_var = str(precip_var)
+        self.p_mean = float(scaling[precip_var]["mean"])
+        self.p_std = float(scaling[precip_var]["std"])
+        self.exponent = float(exponent)
+        self.ref_precip = float(ref_precip)
+        self.min_weight = float(min_weight)
+        self.precip_idx = None
+
+    def setup(self, trainer):
+        super().setup(trainer)
+        names = list(trainer.output_variables)
+        if self.precip_var not in names:
+            raise ValueError(
+                f"precip_var {self.precip_var!r} is not a model output: {names}"
+            )
+        self.precip_idx = names.index(self.precip_var)
+
+    def forward(self, prediction, target, average_channels=True):
+        """
+        Weighted MSE per channel. Tensors are expected to be in the shape [N, B, F, C, H, W]
+
+        Parameters
+        ----------
+        prediction: torch.Tensor
+            The prediction tensor
+        target: torch.Tensor
+            The target tensor
+        average_channels: bool, optional
+            whether the mean of the channels should be taken
+        """
+        if not (prediction.ndim == 6 and target.ndim == 6):
+            raise AssertionError("Expected predictions to have 6 dimensions")
+        i = self.precip_idx
+        se = (target - prediction) ** 2
+        precip = (target[:, :, :, i] * self.p_std + self.p_mean).clamp_min(0.0)
+        weight = (precip / self.ref_precip).pow(self.exponent).clamp_min(self.min_weight)
+        d = se.mean(dim=(0, 1, 2, 4, 5))
+        d_precip = (se[:, :, :, i] * weight).mean()
+        d = th.cat([d[:i], d_precip.reshape(1), d[i + 1 :]]) * self.loss_weights
+        if average_channels:
+            return th.mean(d)
+        else:
+            return d
+
+
 class ConditionalWeightLoss( th.nn.MSELoss ):
     """
     Conditional loss for precipitation diagnostic model.
