@@ -63,8 +63,9 @@ def _model(coupled=True, coordinates=True, steps=1, checkpointing=False, seed=0,
     if coordinates:
         encoder["coordinates"] = _coordinates()
     if checkpointing:
-        encoder["per_level_checkpointing"] = [True, False, False]
-        decoder["per_level_checkpointing"] = [False, False, True]
+        # Every level, so each decoder ConvGRU is recomputed from an explicitly passed state.
+        encoder["per_level_checkpointing"] = [True, True, True]
+        decoder["per_level_checkpointing"] = [True, True, True]
     couplings = [{"params": {"variables": _COUPLED, "input_times": ["0h"]}}] if coupled else []
     kwargs = dict(
         encoder=OmegaConf.create(encoder),
@@ -376,10 +377,10 @@ def test_static_hidden_state_keeps_eager_results():
 
 
 def test_per_level_checkpointing_gives_the_same_values_and_gradients():
-    inputs = _inputs(steps=2)
+    inputs = _inputs(steps=3)
     results = []
     for checkpointing in (False, True):
-        model = _randomise_level_terms(_model(steps=2, checkpointing=checkpointing)).train()
+        model = _randomise_level_terms(_model(steps=3, checkpointing=checkpointing)).train()
         model.reset()
         out = model(inputs)
         out.square().mean().backward()
@@ -388,6 +389,8 @@ def test_per_level_checkpointing_gives_the_same_values_and_gradients():
     assert th.allclose(results[0][0], results[1][0], atol=1e-6)
     assert th.allclose(results[0][1], results[1][1], atol=1e-6)
     assert results[0][1].abs().max() > 0
+    # The recompute in the backward pass leaves the carried state as the forward pass set it.
+    assert all(layer["recurrent"].h.shape[0] == _L * 12 for layer in model.decoder.decoder)
 
 
 def test_level_terms_train_and_split_into_matrices_and_biases():

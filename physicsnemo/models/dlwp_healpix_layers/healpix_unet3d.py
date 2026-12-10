@@ -33,6 +33,7 @@ from typing import Sequence
 import torch as th
 import torch.nn as nn
 from omegaconf import DictConfig, ListConfig, OmegaConf
+from torch.utils.checkpoint import checkpoint
 
 from .healpix_decoder import UNetDecoder
 from .healpix_encoder import UNetEncoder
@@ -581,9 +582,60 @@ class UNetDecoder3D(UNetDecoder):
         )
         self.n_levels = n_levels
 
+    def _level_with_state(self, layer, x, skip_connection, conditions_cln, sin_lat_gate, hidden):
+        """One decoder level including its ConvGRU, as a function of the hidden state.
+
+        Checkpointing recomputes this in the backward pass, so it must not depend on, or leave
+        behind, module state: the GRU's state is swapped in for the call and restored after it.
+        """
+        gru = layer["recurrent"]
+        x = self._forward_layer_pass(layer, x, skip_connection, conditions_cln, sin_lat_gate)
+        keep, gru.h = gru.h, hidden
+        x = gru(x, sin_lat_gate=sin_lat_gate)
+        hidden, gru.h = gru.h, keep
+        return x, hidden
+
     def forward(self, inputs, conditions_cln=None, sin_lat_gate=None):
-        return super().forward(
-            inputs,
-            conditions_cln=_tile_levels(conditions_cln, self.n_levels),
-            sin_lat_gate=_tile_levels(sin_lat_gate, self.n_levels),
-        )
+        """As ``UNetDecoder.forward``, with the ConvGRU inside the checkpointed region of its level.
+
+        With one hidden state per voxel the GRU's intermediates are a large share of what the
+        backward pass keeps, so a checkpointed level recomputes them too.
+        """
+        conditions_cln = _tile_levels(conditions_cln, self.n_levels)
+        sin_lat_gate = _tile_levels(sin_lat_gate, self.n_levels)
+        x = inputs[-1]
+        gate = None
+        for n, layer in enumerate(self.decoder):
+            skip_connection = inputs[-1 - n] if layer["upsamp"] is not None else None
+            if sin_lat_gate is not None:
+                gate = sin_lat_gate[n] if isinstance(sin_lat_gate, (list, tuple)) else sin_lat_gate
+            gru = layer["recurrent"]
+            if self.per_level_checkpointing[n] and gru is not None and th.is_grad_enabled():
+                x, gru.h = checkpoint(
+                    self._level_with_state,
+                    layer,
+                    x,
+                    skip_connection,
+                    conditions_cln,
+                    gate,
+                    gru.h,
+                    use_reentrant=False,
+                    preserve_rng_state=self.preserve_rng_state,
+                )
+                continue
+            if self.per_level_checkpointing[n]:
+                x = checkpoint(
+                    self._forward_layer_pass,
+                    layer,
+                    x,
+                    skip_connection,
+                    conditions_cln,
+                    gate,
+                    use_reentrant=False,
+                    preserve_rng_state=self.preserve_rng_state,
+                )
+            else:
+                x = self._forward_layer_pass(layer, x, skip_connection, conditions_cln, gate)
+            if gru is not None:
+                x = gru(x, sin_lat_gate=gate)
+        return self.output_layer(x, sin_lat_gate=gate)
