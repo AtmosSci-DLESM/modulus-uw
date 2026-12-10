@@ -583,17 +583,17 @@ class UNetDecoder3D(UNetDecoder):
         self.n_levels = n_levels
 
     def _level_with_state(self, layer, x, skip_connection, conditions_cln, sin_lat_gate, hidden):
-        """One decoder level including its ConvGRU, as a function of the hidden state.
+        """One decoder level including its ConvGRU, as a pure function of the hidden state.
 
-        Checkpointing recomputes this in the backward pass, so it must not depend on, or leave
-        behind, module state: the GRU's state is swapped in for the call and restored after it.
+        Checkpointing recomputes this in the backward pass, and a compiled model keeps a
+        checkpointed region compiled only when it has no side effects, so nothing here reads or
+        writes module state: the caller passes the state in and stores the returned one.
         """
-        gru = layer["recurrent"]
         x = self._forward_layer_pass(layer, x, skip_connection, conditions_cln, sin_lat_gate)
-        keep, gru.h = gru.h, hidden
-        x = gru(x, sin_lat_gate=sin_lat_gate)
-        hidden, gru.h = gru.h, keep
-        return x, hidden
+        if hidden.shape != x.shape:  # the placeholder a reset leaves
+            hidden = th.zeros_like(x)
+        hidden = layer["recurrent"].step(x, hidden)
+        return x + hidden, hidden
 
     def forward(self, inputs, conditions_cln=None, sin_lat_gate=None):
         """As ``UNetDecoder.forward``, with the ConvGRU inside the checkpointed region of its level.
