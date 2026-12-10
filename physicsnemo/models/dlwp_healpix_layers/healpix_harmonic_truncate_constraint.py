@@ -139,8 +139,13 @@ class HarmonicSkipTruncateConstraint(torch.nn.Module):
             transforms["visht"] = VectoriSHT(**kw).to(device)
         return transforms
 
+    @torch.compiler.disable
     def lowpass(self, state: torch.Tensor) -> torch.Tensor:
-        """``[B, F, T, C, H, W]`` normalised fields in the order scalars, then (east, north) pairs."""
+        """``[B, F, T, C, H, W]`` normalised fields in the order scalars, then (east, north) pairs.
+
+        Kept out of torch.compile: the cuHPX calls break the traced graph, and the pieces between them were
+        recompiled on every call.
+        """
         t = self._transforms
         b, f, steps, c, h, w = state.shape
         with torch.autocast(device_type=state.device.type, enabled=False):
