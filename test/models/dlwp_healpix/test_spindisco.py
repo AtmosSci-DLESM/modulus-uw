@@ -137,7 +137,7 @@ def test_rotation_equivariance_improves_with_resolution():
         chi = frame_rotation_angle(rot, lat, lon)
         on_grid = conv_tables(lat, lon, lat, lon, theta_c, fold_correction=False)
         off_grid = conv_tables(lat_b, lon_b, lat, lon, theta_c, fold_correction=False)
-        for s, n in ((0, 0), (0, 1), (1, -1), (1, 0), (1, 1)):
+        for s, n in ((0, 0), (0, 1), (0, 2), (1, -1), (1, 0), (1, 1)):
             field = _fields(lat, lon)[s]
             rotated = (
                 np.exp(1j * s * chi) * _fields(lat_b, lon_b)[s]
@@ -147,7 +147,7 @@ def test_rotation_equivariance_improves_with_resolution():
                 off_grid, field, _fields(lat_b, lon_b)[s], s, n
             )
             errors[nside, s, n] = np.linalg.norm(lhs - rhs) / np.linalg.norm(rhs)
-    for s, n in ((0, 0), (0, 1), (1, -1), (1, 0), (1, 1)):
+    for s, n in ((0, 0), (0, 1), (0, 2), (1, -1), (1, 0), (1, 1)):
         assert errors[16, s, n] < 0.02, (s, n, errors[16, s, n])
         assert errors[16, s, n] < errors[8, s, n], (s, n)
 

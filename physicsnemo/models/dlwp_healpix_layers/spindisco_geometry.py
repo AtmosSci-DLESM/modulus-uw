@@ -162,6 +162,31 @@ def radial_basis(
     )
 
 
+def _remove_low_moments(e, n, theta, alpha, window):
+    """Mode-n kernel ``e [P, K, NNB]`` minus the window-weighted combination of low-order terms that zeroes its
+    discrete moments ``sum e theta^p e^{i m alpha}`` for ``1 <= p <= n`` (``m = -p, -p + 2, ..., p``), except the
+    one the continuous kernel responds to (``p = n, m = -n``).
+
+    The continuous kernel ``R(theta) e^{i n alpha}`` annihilates every Taylor term of the input of degree below n
+    and, at degree n, all but ``theta^n e^{-i n alpha}``. On the pixels the sums do not vanish: for n = 2 the
+    gradient of a smooth field leaks into the spin-2 output with a factor that depends on the orientation of the
+    grid, and the leak grows relative to the (second-derivative) signal as the grid is refined.
+    """
+    tests = [
+        theta**p * np.exp(1j * m * alpha)
+        for p in range(1, n + 1)
+        for m in range(-p, p + 1, 2)
+        if (p, m) != (n, -n)
+    ]
+    basis = [window * t.conj() for t in tests]
+    gram = np.array([[(b * t).sum(-1) for b in basis] for t in tests])  # [J, J, P]
+    moments = np.stack([(e * t[:, None]).sum(-1) for t in tests], -1)  # [P, K, J]
+    coef = np.linalg.solve(np.moveaxis(gram, -1, 0)[:, None], moments[..., None])[..., 0]
+    for j, b in enumerate(basis):
+        e = e - coef[..., j, None] * b[:, None]
+    return e
+
+
 def conv_tables(
     lat_out,
     lon_out,
@@ -171,6 +196,7 @@ def conv_tables(
     n_radial: int = 3,
     n_max: int = 2,
     fold_correction: bool = True,
+    moment_correction: bool = True,
 ) -> dict:
     """Neighbourhood tables of a convolution from the input pixels to the output pixels.
 
@@ -190,6 +216,10 @@ def conv_tables(
     otherwise a normalised Hann weight over the cap. With ``fold_correction=False`` the planes are left uncorrected
     and ``m0 [P, n_max, K]`` (complex, modes 1..n_max) is returned as well, for callers that know the input value at
     the output point (rotation tests at off-grid points).
+
+    ``moment_correction`` also removes the discrete first and second moments that the continuous kernel annihilates,
+    for the modes with ``n >= 2`` (``_remove_low_moments``). Without it the rotation error of the scalar -> spin-2
+    kernel grows with resolution (4, 6, 11 % at nside 8, 16, 32 for a cap of 4 cells; 0.8, 0.6, 0.5 % with it).
     """
     lat_out, lon_out = (
         np.asarray(lat_out, dtype=np.float64).ravel(),
@@ -239,6 +269,9 @@ def conv_tables(
             kern[:, 0] = radial
             continue
         e = radial * np.exp(1j * n * ax)[:, None, :]
+        if moment_correction and n >= 2:
+            hann = np.cos(0.5 * np.pi * np.clip(theta / theta_c, 0, 1)) ** 2 * valid * quad
+            e = _remove_low_moments(e, n, theta, ax, hann)
         m0[:, n - 1] = e.sum(-1)
         if fold_correction:
             e = e - m0[:, n - 1, :, None] * cor[:, None, :]
