@@ -269,9 +269,10 @@ class SpinAct(nn.Module):
                 f"p={p} product channels need n0 >= p, n1 >= 2p, n2 >= p, got {self.n}"
             )
         self.out = (n0 + p, n1 + 2 * p, n2 + 2 * p) if p else self.n
-        self.b0 = nn.Parameter(torch.zeros(n_levels, n0))
-        self.a = nn.Parameter(torch.ones(n_levels, n0 + n1 + n2))
-        self.c = nn.Parameter(torch.zeros(n_levels, n0 + n1 + n2))
+        # 1-D, so that optimizers treat them as biases and gains rather than matrices.
+        self.b0 = nn.Parameter(torch.zeros(n_levels * n0))
+        self.a = nn.Parameter(torch.ones(n_levels * (n0 + n1 + n2)))
+        self.c = nn.Parameter(torch.zeros(n_levels * (n0 + n1 + n2)))
 
     def forward(self, h: torch.Tensor) -> torch.Tensor:
         n0, n1, n2 = self.n
@@ -282,9 +283,10 @@ class SpinAct(nn.Module):
         # sqrt(. + tiny) keeps the gradient finite where a vector vanishes.
         mod = torch.sqrt(re.square() + im.square() + 1e-20)
         mod = torch.cat([im[..., :n0].abs(), mod[..., n0:]], -1)
-        gate = torch.sigmoid(self.a * mod + self.c)
+        a, c = self.a.view(self.n_levels, -1), self.c.view(self.n_levels, -1)
+        gate = torch.sigmoid(a * mod + c)
         out_re = torch.cat(
-            [F.gelu(re[..., :n0] + self.b0), re[..., n0:] * gate[..., n0:]], -1
+            [F.gelu(re[..., :n0] + self.b0.view(self.n_levels, -1)), re[..., n0:] * gate[..., n0:]], -1
         )
         out_im = im * gate
         if not p:
@@ -380,6 +382,127 @@ class VerticalMix(nn.Module):
         return x + torch.cat(outs, -1).flatten(3)
 
 
+class _Grids(nn.Module):
+    """Per-resolution pixel tables for the Coriolis gates, and the options shared by both halves of the UNet."""
+
+    def __init__(
+        self,
+        nside: int,
+        n_levels: int,
+        width: Sequence[int],
+        ratio: Sequence[int],
+        expand: int,
+        n_gates: int,
+        n_radial: int,
+        prod_frac: float,
+        cap_cells: float,
+        resample_cells: float,
+        ls_init: float,
+        table_dtype,
+    ):
+        super().__init__()
+        self.n_res, self.n_gates, self.n_levels = len(width), n_gates, n_levels
+        self.nsides = [nside >> i for i in range(self.n_res)]
+        self.cell = [math.sqrt(4 * math.pi / (12 * n * n)) for n in self.nsides]
+        self.ch = [tuple(r * w for r in ratio) for w in width]
+        self.cap_cells, self.resample_cells = cap_cells, resample_cells
+        self.n_radial, self.table_dtype = n_radial, table_dtype
+        self.kw = dict(n_levels=n_levels, n_gates=n_gates)
+        self.block_kw = dict(expand=expand, prod_frac=prod_frac, ls_init=ls_init, **self.kw)
+        for i, n in enumerate(self.nsides):
+            lat, lon = face_centres(n)
+            ring, sin_ring = ring_index(lat)
+            self.register_buffer(f"ring{i}", torch.from_numpy(ring), persistent=False)
+            self.register_buffer(f"sin_ring{i}", torch.from_numpy(sin_ring).to(table_dtype), persistent=False)
+            self.register_buffer(f"xyz{i}", torch.from_numpy(unit_vector(lat, lon)).to(table_dtype), persistent=False)
+
+    def tables(self, i_out: int, i_in: int) -> ConvTables:
+        """Tables within resolution ``i_out == i_in`` or between two adjacent resolutions."""
+        if i_out == i_in:
+            radius = (self.cap_cells - 1e-3) * self.cell[i_out]
+        else:
+            radius = self.resample_cells * self.cell[max(i_out, i_in)]
+        return ConvTables(self.nsides[i_out], self.nsides[i_in], radius, self.n_radial, self.table_dtype)
+
+    def stage(self, tables: ConvTables, i: int, n_blocks: int) -> nn.ModuleList:
+        return nn.ModuleList(Block(tables, self.ch[i], **self.block_kw) for _ in range(n_blocks))
+
+    def vertical(self, i: int) -> nn.Module:
+        return VerticalMix(self.ch[i], self.n_levels) if self.n_levels > 1 else nn.Identity()
+
+    def gates(self, axis: torch.Tensor | None = None) -> list[Gate]:
+        """One gate table per resolution: per ring for the planet's own axis, per pixel for any other ``axis``."""
+        if axis is None:
+            return [
+                Gate(getattr(self, f"sin_ring{i}"), getattr(self, f"ring{i}"), self.n_gates) for i in range(self.n_res)
+            ]
+        gates = []
+        for i in range(self.n_res):
+            xyz = getattr(self, f"xyz{i}")
+            gates.append(Gate(xyz @ axis.to(xyz.dtype), torch.arange(xyz.shape[0], device=xyz.device), self.n_gates))
+        return gates
+
+
+class SpinDiscoEncoder(_Grids):
+    """Stem, encoder stages and down-sampling. ``forward`` returns the skip tensor of every resolution but the
+    coarsest, then the coarsest features."""
+
+    def __init__(self, nside: int, cin: Sequence[int], depth: Sequence[int], same=None, **options):
+        super().__init__(nside, **options)
+        if len(depth) != self.n_res:
+            raise ValueError(f"depth needs {self.n_res} entries, got {len(depth)}")
+        same = same or [self.tables(i, i) for i in range(self.n_res)]
+        self.stem = DepthwiseMix(same[0], cin, self.ch[0], norm=False, **self.kw)
+        self.enc = nn.ModuleList(self.stage(same[i], i, depth[i]) for i in range(self.n_res))
+        self.enc_vertical = nn.ModuleList(self.vertical(i) for i in range(self.n_res))
+        self.down = nn.ModuleList(
+            DepthwiseMix(self.tables(i + 1, i), self.ch[i], self.ch[i + 1], **self.kw) for i in range(self.n_res - 1)
+        )
+
+    def forward(self, x: torch.Tensor, axis: torch.Tensor | None = None) -> list[torch.Tensor]:
+        g = self.gates(axis)
+        h = self.stem(x, g[0])
+        out = []
+        for i in range(self.n_res):
+            for block in self.enc[i]:
+                h = block(h, g[i])
+            h = self.enc_vertical[i](h)
+            out.append(h)
+            if i < self.n_res - 1:
+                h = self.down[i](h, g[i + 1])
+        return out
+
+
+class SpinDiscoDecoder(_Grids):
+    """Up-sampling, decoder stages and the output head. ``depth`` lists the blocks from the second-coarsest
+    resolution to the finest. The head adds a pointwise map of the network input ``x``."""
+
+    def __init__(self, nside: int, cin: Sequence[int], cout: Sequence[int], depth: Sequence[int], head_gain: float = 0.1,
+                 same=None, **options):  # fmt: skip
+        super().__init__(nside, **options)
+        if len(depth) != self.n_res - 1:
+            raise ValueError(f"depth needs {self.n_res - 1} entries, got {len(depth)}")
+        same = same or [self.tables(i, i) for i in range(self.n_res - 1)]
+        rng = range(self.n_res - 1)
+        self.up_pre = nn.ModuleList(PointMix(self.ch[i + 1], self.ch[i], **self.kw) for i in rng)
+        self.up = nn.ModuleList(DepthwiseMix(self.tables(i, i + 1), self.ch[i], self.ch[i], **self.kw) for i in rng)
+        self.skip = nn.ModuleList(PointMix(self.ch[i], self.ch[i], **self.kw) for i in rng)
+        self.dec = nn.ModuleList(self.stage(same[i], i, depth[self.n_res - 2 - i]) for i in rng)
+        self.dec_vertical = nn.ModuleList(self.vertical(i) for i in rng)
+        self.head = PointMix(self.ch[0], cout, gain=head_gain, **self.kw)
+        self.head_in = PointMix(cin, cout, gain=head_gain, **self.kw)
+
+    def forward(self, features: Sequence[torch.Tensor], x: torch.Tensor, axis: torch.Tensor | None = None) -> torch.Tensor:
+        g = self.gates(axis)
+        h = features[-1]
+        for i in range(self.n_res - 2, -1, -1):
+            h = self.skip[i](features[i], g[i], add=self.up[i](self.up_pre[i](h, g[i + 1]), g[i]))
+            for block in self.dec[i]:
+                h = block(h, g[i])
+            h = self.dec_vertical[i](h)
+        return self.head(h, g[0], add=self.head_in(x, g[0]))
+
+
 class SpinDiscoUNet(nn.Module):
     """``forward(x [P, B, 2, L * (cin0 + cin1)], axis=None)`` -> ``[P, B, 2, L * (cout0 + cout1)]``.
 
@@ -412,115 +535,18 @@ class SpinDiscoUNet(nn.Module):
         super().__init__()
         n_res = len(width)
         if len(depth) != 2 * n_res - 1:
-            raise ValueError(
-                f"depth needs {2 * n_res - 1} entries for {n_res} resolutions, got {len(depth)}"
-            )
-        self.n_res, self.n_gates, self.n_levels = n_res, n_gates, n_levels
-        nsides = [nside >> i for i in range(n_res)]
-        cell = [math.sqrt(4 * math.pi / (12 * n * n)) for n in nsides]
-        ch = [tuple(r * w for r in ratio) for w in width]
+            raise ValueError(f"depth needs {2 * n_res - 1} entries for {n_res} resolutions, got {len(depth)}")
         cin, cout = (cin[0], cin[1], 0), (cout[0], cout[1], 0)
-        self.cin, self.cout = cin, cout
+        options = dict(n_levels=n_levels, width=width, ratio=ratio, expand=expand, n_gates=n_gates, n_radial=n_radial,
+                       prod_frac=prod_frac, cap_cells=cap_cells, resample_cells=resample_cells, ls_init=ls_init,
+                       table_dtype=table_dtype)  # fmt: skip
+        self.encoder = SpinDiscoEncoder(nside, cin, depth[:n_res], **options)
+        # Both halves use the same tables within a resolution.
+        same = [stage[0].conv.tables for stage in self.encoder.enc[: n_res - 1]]
+        self.decoder = SpinDiscoDecoder(nside, cin, cout, depth[n_res:], head_gain, same=same, **options)
 
-        def tables(i_out, i_in, radius):
-            return ConvTables(
-                nsides[i_out], nsides[i_in], radius, n_radial, table_dtype
-            )
-
-        same = [tables(i, i, (cap_cells - 1e-3) * cell[i]) for i in range(n_res)]
-        down = [
-            tables(i + 1, i, resample_cells * cell[i + 1]) for i in range(n_res - 1)
-        ]
-        up = [tables(i, i + 1, resample_cells * cell[i + 1]) for i in range(n_res - 1)]
-        kw = dict(n_levels=n_levels, n_gates=n_gates)
-        bk = dict(expand=expand, prod_frac=prod_frac, ls_init=ls_init, **kw)
-
-        def stage(i, n_blocks):
-            return nn.ModuleList(Block(same[i], ch[i], **bk) for _ in range(n_blocks))
-
-        def vertical(i):
-            return VerticalMix(ch[i], n_levels) if n_levels > 1 else nn.Identity()
-
-        self.stem = DepthwiseMix(same[0], cin, ch[0], norm=False, **kw)
-        self.enc = nn.ModuleList(stage(i, depth[i]) for i in range(n_res))
-        self.enc_vertical = nn.ModuleList(vertical(i) for i in range(n_res))
-        self.down = nn.ModuleList(
-            DepthwiseMix(down[i], ch[i], ch[i + 1], **kw) for i in range(n_res - 1)
-        )
-        self.up_pre = nn.ModuleList(
-            PointMix(ch[i + 1], ch[i], **kw) for i in range(n_res - 1)
-        )
-        self.up = nn.ModuleList(
-            DepthwiseMix(up[i], ch[i], ch[i], **kw) for i in range(n_res - 1)
-        )
-        self.skip = nn.ModuleList(
-            PointMix(ch[i], ch[i], **kw) for i in range(n_res - 1)
-        )
-        self.dec = nn.ModuleList(
-            stage(i, depth[2 * n_res - 2 - i]) for i in range(n_res - 1)
-        )
-        self.dec_vertical = nn.ModuleList(vertical(i) for i in range(n_res - 1))
-        self.head = PointMix(ch[0], cout, gain=head_gain, **kw)
-        self.head_in = PointMix(cin, cout, gain=head_gain, **kw)
-        for i, n in enumerate(nsides):
-            lat, lon = face_centres(n)
-            ring, sin_ring = ring_index(lat)
-            self.register_buffer(f"ring{i}", torch.from_numpy(ring), persistent=False)
-            self.register_buffer(
-                f"sin_ring{i}",
-                torch.from_numpy(sin_ring).to(table_dtype),
-                persistent=False,
-            )
-            self.register_buffer(
-                f"xyz{i}",
-                torch.from_numpy(unit_vector(lat, lon)).to(table_dtype),
-                persistent=False,
-            )
-
-    def gates(self, axis: torch.Tensor | None = None) -> list[Gate]:
-        """One gate table per resolution: per ring for the planet's own axis, per pixel for any other ``axis``."""
-        if axis is None:
-            return [
-                Gate(
-                    getattr(self, f"sin_ring{i}"),
-                    getattr(self, f"ring{i}"),
-                    self.n_gates,
-                )
-                for i in range(self.n_res)
-            ]
-        gates = []
-        for i in range(self.n_res):
-            xyz = getattr(self, f"xyz{i}")
-            gates.append(
-                Gate(
-                    xyz @ axis.to(xyz.dtype),
-                    torch.arange(xyz.shape[0], device=xyz.device),
-                    self.n_gates,
-                )
-            )
-        return gates
-
-    def forward(
-        self, x: torch.Tensor, axis: torch.Tensor | None = None
-    ) -> torch.Tensor:
-        g = self.gates(axis)
-        h = self.stem(x, g[0])
-        skips = []
-        for i in range(self.n_res):
-            for block in self.enc[i]:
-                h = block(h, g[i])
-            h = self.enc_vertical[i](h)
-            if i < self.n_res - 1:
-                skips.append(h)
-                h = self.down[i](h, g[i + 1])
-        for i in range(self.n_res - 2, -1, -1):
-            h = self.skip[i](
-                skips[i], g[i], add=self.up[i](self.up_pre[i](h, g[i + 1]), g[i])
-            )
-            for block in self.dec[i]:
-                h = block(h, g[i])
-            h = self.dec_vertical[i](h)
-        return self.head(h, g[0], add=self.head_in(x, g[0]))
+    def forward(self, x: torch.Tensor, axis: torch.Tensor | None = None) -> torch.Tensor:
+        return self.decoder(self.encoder(x, axis), x, axis)
 
 
 def pack(
