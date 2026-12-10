@@ -103,7 +103,10 @@ class HarmonicSkipTruncateConstraint(torch.nn.Module):
         buf("_mean", [float(scaling[n]["mean"]) for n in components])
         buf("_response", response)
         self.n_scalars, self.n_vectors = len(scalars), len(pairs)
-        object.__setattr__(self, "_transforms", None)
+        # Built here, on the current CUDA device, and kept out of the module tree (plain attribute): the transforms
+        # hold large tables that must not enter checkpoints, and building them lazily inside forward would make
+        # torch.compile trace through the cuHPX / earth2grid setup code.
+        object.__setattr__(self, "_transforms", self._build(torch.device("cuda", torch.cuda.current_device())))
 
     def __deepcopy__(self, memo):
         # The transforms hold large tables and no state: copies (EMA model) share them.
@@ -138,8 +141,6 @@ class HarmonicSkipTruncateConstraint(torch.nn.Module):
 
     def lowpass(self, state: torch.Tensor) -> torch.Tensor:
         """``[B, F, T, C, H, W]`` normalised fields in the order scalars, then (east, north) pairs."""
-        if self._transforms is None:
-            object.__setattr__(self, "_transforms", self._build(state.device))
         t = self._transforms
         b, f, steps, c, h, w = state.shape
         with torch.autocast(device_type=state.device.type, enabled=False):
