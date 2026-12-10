@@ -12,6 +12,12 @@ parts; filtering the two components as scalars would not commute with rotations.
 
 The transforms use the HEALPix ring quadrature, which is not exact: with ``response = 1`` a field band-limited to
 ``l < 1.5 nside`` comes back with a relative error of order 1e-3.
+
+cuHPX keeps one FFT plan and one work buffer per process and direction. The plan is rebuilt whenever a call uses
+another ``mmax`` (or a larger batch) than the last one, and building a plan fails inside CUDA-graph capture. Every
+transform here therefore runs at ``lmax = mmax = 3 nside - 1``, the size the other cuHPX users of a training step
+(window noise, spectral losses) use, with the response zero above its last degree. The inverse transforms return a
+view of the shared work buffer, so their results are copied before the next transform runs.
 """
 
 from __future__ import annotations
@@ -75,9 +81,10 @@ class HarmonicSkipTruncateConstraint(torch.nn.Module):
                 raise ValueError(f"truncate variable {name!r} must be both an input and an output")
         self.nside = int(nside)
         response = [1.0] * (3 * self.nside // 2) if response is None else [float(v) for v in response]
-        self.n_degrees = len(response)
-        if self.n_degrees > 3 * self.nside:
-            raise ValueError(f"nside {self.nside} resolves degrees below {3 * self.nside}, got {self.n_degrees}")
+        self.lmax = 3 * self.nside - 1  # number of degrees of the transforms (see module docstring)
+        if len(response) > self.lmax:
+            raise ValueError(f"nside {self.nside} transforms hold {self.lmax} degrees, got {len(response)}")
+        response = response + [0.0] * (self.lmax - len(response))
         pairs = _vector_pairs(selected, vector_pairs)
         in_pair = {name for pair in pairs for name in pair}
         scalars = [name for name in selected if name not in in_pair]
@@ -116,7 +123,7 @@ class HarmonicSkipTruncateConstraint(torch.nn.Module):
         level = int(round(math.log2(self.nside)))
         ring = earth2grid.healpix.Grid(level=level, pixel_order=PixelOrder.RING)
         faces = earth2grid.healpix.Grid(level=level, pixel_order=HEALPIX_PAD_XY)
-        kw = dict(nside=self.nside, lmax=self.n_degrees, mmax=self.n_degrees)
+        kw = dict(nside=self.nside, lmax=self.lmax, mmax=self.lmax)
         transforms = {
             "to_ring": earth2grid.get_regridder(faces, ring).to(torch.float32).to(device),
             "from_ring": earth2grid.get_regridder(ring, faces).to(torch.float32).to(device),
@@ -141,8 +148,7 @@ class HarmonicSkipTruncateConstraint(torch.nn.Module):
             response = self._response.view(-1, 1)
             parts = []
             if self.n_scalars:
-                # Copy the result out of iSHTCUDA: without the copy, the values of the scalar channels
-                # change between two identical calls of this function.
+                # clone: the result is a view of cuHPX's work buffer, which the vector transform below reuses.
                 coeffs = t["sht"](x[:, : self.n_scalars].reshape(-1, x.shape[-1]).contiguous())
                 parts.append(t["isht"](coeffs * response).view(b * steps, self.n_scalars, -1).clone())
             if self.n_vectors:
