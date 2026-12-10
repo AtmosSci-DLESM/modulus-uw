@@ -381,9 +381,15 @@ class ReflectionSteerableConvGRUBlock(nn.Module):
 
     def forward(self, inputs: th.Tensor, sin_lat_gate: Optional[th.Tensor] = None) -> th.Tensor:
         _prepare_hidden(self, inputs)
+        h_next = self.step(inputs, self.h)
+        _store_hidden(self, h_next)
+        return inputs + h_next
 
+    def step(self, inputs: th.Tensor, h: th.Tensor) -> th.Tensor:
+        """Next hidden state from ``inputs`` and the state ``h``. Reads and writes no module state,
+        so a caller can checkpoint it with the state passed explicitly."""
         xe, xo = split_banks(inputs, self.n_even)
-        he, ho = split_banks(self.h, self.n_even)
+        he, ho = split_banks(h, self.n_even)
 
         # sin_lat_gate unused (API kept for encoder wiring).
         gates = self.conv_gates(th.cat([xe, he], dim=1))
@@ -401,9 +407,7 @@ class ReflectionSteerableConvGRUBlock(nn.Module):
         cnm = th.tanh(self.conv_can(combined_can))
 
         update_gate = merge_banks(update_e, update_o)
-        h_next = (1 - update_gate) * self.h + update_gate * cnm
-        _store_hidden(self, h_next)
-        return inputs + h_next
+        return (1 - update_gate) * h + update_gate * cnm
 
     def reset(self):
         _zero_hidden(self)

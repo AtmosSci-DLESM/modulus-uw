@@ -21,7 +21,7 @@ from typing import Sequence
 
 import pandas as pd
 import torch as th
-from hydra.utils import instantiate
+from hydra.utils import get_class, instantiate
 from omegaconf import DictConfig
 
 from physicsnemo.models.dlwp_healpix_layers import (
@@ -31,6 +31,7 @@ from physicsnemo.models.dlwp_healpix_layers import (
 )
 from physicsnemo.models.dlwp_healpix_layers.coupled_partial_conv import (
     build_coupled_partial_conv_stem,
+    coupled_variable_channel_names,
 )
 from physicsnemo.models.dlwp_healpix_layers.reflection_ops import (
     apply_channel_order,
@@ -329,6 +330,13 @@ class HEALPixRecUNet(Module):
         encoder_kwargs["odd_fraction"] = self.odd_fraction
         decoder_kwargs["odd_fraction"] = self.odd_fraction
 
+        # Encoder / decoder classes that sort channels by variable (takes_channel_names)
+        # get the names of the channels they receive / return, in that order.
+        if getattr(get_class(encoder["_target_"]), "takes_channel_names", False):
+            encoder_kwargs["input_channel_names"] = self._encoder_input_names()
+        if getattr(get_class(decoder["_target_"]), "takes_channel_names", False):
+            decoder_kwargs["output_channel_names"] = self._decoder_output_names()
+
         self.encoder = instantiate(**encoder_kwargs)
         self.decoder = instantiate(**decoder_kwargs)
 
@@ -526,6 +534,38 @@ class HEALPixRecUNet(Module):
         self.register_buffer("structural_out_order", th.tensor(out_order, dtype=th.long), persistent=False)
         self.register_buffer("structural_out_inverse", th.tensor(out_inverse, dtype=th.long), persistent=False)
         self.structural_output_n_even = len(even_out)
+
+    def _encoder_input_names(self) -> list[str]:
+        """Variable name of every encoder input channel, in the order the encoder receives them.
+
+        Layout of ``_reshape_inputs`` (``[T * prognostics | T * decoder inputs | constants |
+        couplings]``), in the structural ``[even | odd]`` order when that mode is on. Decoder
+        inputs have no variable names and are called ``decoder_input_<i>``.
+        """
+        if self.channels is None or (self.n_constants and self.constants is None):
+            raise ValueError("channels and constants must be named for an encoder that takes channel names")
+        names = [str(v) for v in self.channels] * self.input_time_dim
+        names += [f"decoder_input_{i}" for i in range(self.decoder_input_channels)] * self.input_time_dim
+        names += [str(v) for v in (self.constants or [])]
+        names += coupled_variable_channel_names(self.couplings)
+        if len(names) != self._compute_input_channels():
+            raise ValueError(f"{len(names)} input channel names for {self._compute_input_channels()} channels")
+        if self.reflection_equivariance_mode == "structural":
+            names = [names[i] for i in self.structural_in_order.tolist()]
+        return names
+
+    def _decoder_output_names(self) -> list[str]:
+        """Variable name of every decoder output channel, in the order the decoder returns them."""
+        out_names = self.output_channel_names if self.output_channel_names is not None else self.channels
+        if out_names is None:
+            raise ValueError("channels must be named for a decoder that takes channel names")
+        t_out = 1 if self.is_diagnostic else self.input_time_dim
+        names = [str(v) for v in out_names][: self.output_channels] * t_out
+        if len(names) != self._compute_output_channels():
+            raise ValueError(f"{len(names)} output channel names for {self._compute_output_channels()} channels")
+        if self.reflection_equivariance_mode == "structural":
+            names = [names[i] for i in self.structural_out_order.tolist()]
+        return names
 
     def _sin_lat_gates_for_batch(self, batch_faces: int) -> list | None:
         """sin_lat folded tensors at each encoder nside (shallow → deep).
