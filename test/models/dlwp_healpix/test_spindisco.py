@@ -11,12 +11,18 @@ from physicsnemo.models.dlwp_healpix_layers.spindisco_geometry import (
     face_centres,
     frame_rotation_angle,
     local_frame,
+    ring_index,
     rotate_points,
     rotation_matrix,
     symmetry_permutation,
     unit_vector,
 )
+from physicsnemo.models.dlwp_healpix_layers.spindisco_kernels import (
+    depthwise,
+    depthwise_reference,
+)
 from physicsnemo.models.dlwp_healpix_layers.spindisco_unet import (
+    ConvTables,
     SpinDiscoUNet,
     VerticalMix,
 )
@@ -144,6 +150,64 @@ def test_rotation_equivariance_improves_with_resolution():
     for s, n in ((0, 0), (0, 1), (1, -1), (1, 0), (1, 1)):
         assert errors[16, s, n] < 0.02, (s, n, errors[16, s, n])
         assert errors[16, s, n] < errors[8, s, n], (s, n)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="the fused kernel needs CUDA")
+@pytest.mark.parametrize(
+    "nside_out,nside_in,cells", [(8, 8, 4.0), (4, 8, 3.0), (8, 4, 3.0)]
+)
+def test_fused_kernel_matches_reference(nside_out, nside_in, cells):
+    """Forward values and both gradients of the Triton kernel against the float64 reference, within one
+    resolution and for down- and up-sampling; the channel count is not a multiple of the kernel's tile.
+    """
+    torch.manual_seed(0)
+    dev = torch.device("cuda")
+    theta_c = cells * math.sqrt(4 * math.pi / (12 * min(nside_out, nside_in) ** 2))
+    t32 = ConvTables(nside_out, nside_in, theta_c, 3).to(dev)
+    t64 = ConvTables(nside_out, nside_in, theta_c, 3, dtype=torch.float64).to(dev)
+    spin = torch.tensor(
+        ([0] * 5 + [1] * 4 + [2] * 2) * 3, dtype=torch.int32, device=dev
+    )
+    ring = torch.from_numpy(ring_index(face_centres(nside_out)[0])[0]).to(dev)
+    for targets in ((0, 1, 2), (1,)):
+        tgt = torch.tensor(targets, dtype=torch.int32, device=dev)
+        x = torch.randn(
+            t32.n_in,
+            2,
+            2,
+            spin.numel(),
+            dtype=torch.float64,
+            device=dev,
+            requires_grad=True,
+        )
+        wz = torch.randn(
+            int(ring.max()) + 1,
+            len(targets),
+            spin.numel(),
+            3,
+            2,
+            dtype=torch.float64,
+            device=dev,
+        )
+        wz.requires_grad_(True)
+        y64 = depthwise_reference(x, wz, t64, ring, spin, tgt)
+        probe = torch.randn_like(y64)
+        gx64, gw64 = torch.autograd.grad((y64 * probe).sum(), (x, wz))
+        x32, wz32 = (v.detach().float().requires_grad_(True) for v in (x, wz))
+        y32 = depthwise(x32, wz32, t32, ring, spin, tgt)
+        assert y32.grad_fn is not None and "Depthwise" in type(y32.grad_fn).__name__
+        gx32, gw32 = torch.autograd.grad((y32 * probe.float()).sum(), (x32, wz32))
+        for name, a, b in (
+            ("y", y32, y64),
+            ("grad x", gx32, gx64),
+            ("grad w", gw32, gw64),
+        ):
+            err = float((a.double() - b).abs().max() / b.abs().max())
+            assert err < 2e-5, (name, targets, err)
+        # An input that needs no gradient (the stem) takes the branch without the scatter.
+        y0 = depthwise(x32.detach(), wz32, t32, ring, spin, tgt)
+        (gw0,) = torch.autograd.grad((y0 * probe.float()).sum(), wz32)
+        assert float((gw0.double() - gw64).abs().max() / gw64.abs().max()) < 2e-5
 
 
 if __name__ == "__main__":

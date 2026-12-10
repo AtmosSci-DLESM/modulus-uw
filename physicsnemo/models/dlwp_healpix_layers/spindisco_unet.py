@@ -66,6 +66,16 @@ class ConvTables(nn.Module):
             12 * nside_out**2,
             12 * nside_in**2,
         )
+        # The fused kernel works on tiles whose sides are powers of two: pad the
+        # neighbour axis with zero-weight slots that point at the first neighbour.
+        nnb = tables["nbr"].shape[1]
+        pad = max(16, 1 << (nnb - 1).bit_length()) - nnb
+        tables["nbr"] = np.concatenate(
+            [tables["nbr"], np.repeat(tables["nbr"][:, :1], pad, 1)], 1
+        )
+        for name in ("kern", "cg", "sg"):
+            zeros = np.zeros(tables[name].shape[:-1] + (pad,))
+            tables[name] = np.concatenate([tables[name], zeros], -1)
         self.register_buffer(
             "nbr", torch.from_numpy(tables["nbr"]).to(torch.int32), persistent=False
         )
@@ -130,6 +140,11 @@ class DepthwiseMix(nn.Module):
         self.register_buffer(
             "spin", torch.tensor(spin, dtype=torch.int32), persistent=False
         )
+        self.register_buffer(
+            "target_spin",
+            torch.tensor(self.targets, dtype=torch.int32),
+            persistent=False,
+        )
         gs = _gate_std(n_gates)
         self.dw = nn.Parameter(
             torch.randn(n_levels * c, n_t, n_gates, k)
@@ -157,7 +172,7 @@ class DepthwiseMix(nn.Module):
             ms = x.square().sum(2).mean(0)
             x = x * (self.gamma * torch.rsqrt(ms + self.eps))[None, :, None, :]
         wz = torch.einsum("gjr,ctjk->gtckr", gate.g, self.dw)
-        y = depthwise(x, wz, self.tables, gate.idx, self.spin, self.targets)
+        y = depthwise(x, wz, self.tables, gate.idx, self.spin, self.target_spin)
         n_pix, n_batch = y.shape[1], y.shape[2]
         scale = gate.even[gate.idx].view(n_pix, 1, 1, 1, 1, -1)
         outs = []
