@@ -77,10 +77,9 @@ except ImportError:  # CPU-only installs use the reference path
 if triton is not None:
     _PREC = "ieee"  # exact float32 products
     _BC = 16  # channels per tile
-    # Neighbour slots per warp. With more, the tiles spill out of registers (10x slower backward at 128
-    # neighbours); with fewer, warps sit idle.
-    _FWD_SLOTS_PER_WARP = 32
-    _BWD_SLOTS_PER_WARP = 16
+    # Neighbour slots per warp. With more, the tiles spill out of registers: 10x slower at
+    # 128 neighbours (backward at any batch size, forward from batch 2).
+    _SLOTS_PER_WARP = 16
 
     @triton.jit
     def _weights(WZ, wbase, c, cm, s, tt, K, KBP: tl.constexpr):
@@ -236,7 +235,6 @@ if triton is not None:
 
     def _launch(
         kernel,
-        slots_per_warp,
         tensors,
         tables,
         gate_idx,
@@ -251,7 +249,7 @@ if triton is not None:
             *tensors, tables.nbr, tables.kern, tables.cg, tables.sg, gate_idx, spin, targets,
             n_out, x_shape[1], x_shape[3], k,
             NT=targets.numel(), NNB=nnb, KBP=max(16, 1 << (5 * k - 1).bit_length()), BC=_BC, PREC=_PREC,
-            num_warps=max(1, nnb // slots_per_warp), **consts,
+            num_warps=max(1, nnb // _SLOTS_PER_WARP), **consts,
         )  # fmt: skip
 
     class _Depthwise(torch.autograd.Function):
@@ -267,7 +265,6 @@ if triton is not None:
             )
             _launch(
                 _fwd,
-                _FWD_SLOTS_PER_WARP,
                 (x, wz, y),
                 tables,
                 gate_idx,
@@ -295,7 +292,6 @@ if triton is not None:
             tensors = (x, wz, gy.contiguous(), gx, gw)
             _launch(
                 _bwd,
-                _BWD_SLOTS_PER_WARP,
                 tensors,
                 ctx.tables,
                 ctx.gate_idx,

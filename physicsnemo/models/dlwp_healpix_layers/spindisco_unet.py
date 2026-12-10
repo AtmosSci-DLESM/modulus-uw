@@ -105,13 +105,22 @@ def _gate_std(n_gates: int) -> torch.Tensor:
 
 
 def _level_linear(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
-    """``x [..., L * c]`` times ``weight [L, o, c]`` -> ``[..., L, o]``, each level group with its own matrix."""
+    """``x [P, B, 2, L * c]`` times ``weight [L, o, c]`` -> ``[P, B, 2, L, o]``, each level
+    group with its own matrix.
+
+    Run as a grouped 1x1 convolution on the channels-last view ``[1, L c, P, 2 B]`` of the
+    same memory. cuBLAS is slow on the weight gradient of the equivalent (batched) matrix
+    product, whose output is tiny and whose summed dimension is the pixel count: 2x slower
+    for one group, 3-10x for nine.
+    """
     n_levels, n_out, n_in = weight.shape
-    lead = x.shape[:-1]
-    if n_levels == 1:
-        return F.linear(x, weight[0]).unsqueeze(-2)
-    y = torch.bmm(x.reshape(-1, n_levels, n_in).transpose(0, 1), weight.transpose(1, 2))
-    return y.transpose(0, 1).reshape(*lead, n_levels, n_out)
+    n_pix, n_rest = x.shape[0], x.shape[1] * x.shape[2]
+    y = F.conv2d(
+        x.reshape(1, n_pix, n_rest, n_levels * n_in).permute(0, 3, 1, 2),
+        weight.reshape(n_levels * n_out, n_in, 1, 1),
+        groups=n_levels,
+    )
+    return y.permute(0, 2, 3, 1).reshape(*x.shape[:3], n_levels, n_out)
 
 
 class DepthwiseMix(nn.Module):
