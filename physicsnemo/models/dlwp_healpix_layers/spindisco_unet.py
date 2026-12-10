@@ -92,10 +92,12 @@ class Gate:
 
     def __init__(self, fhat: torch.Tensor, idx: torch.Tensor, n_gates: int):
         powers = torch.stack([fhat**j for j in range(n_gates)], -1)
-        odd = torch.tensor(
-            [j % 2 for j in range(n_gates)], dtype=fhat.dtype, device=fhat.device
-        )
-        self.g = torch.stack([powers * (1 - odd), powers * odd], -1)
+        # Even powers are the real part, odd powers the imaginary part. Built with fills on the device: a
+        # tensor created from Python values is a host-to-device copy, which CUDA-graph capture forbids.
+        re, im = powers.clone(), powers.clone()
+        re[:, 1::2] = 0
+        im[:, 0::2] = 0
+        self.g = torch.stack([re, im], -1)
         self.even = powers[:, ::2].contiguous()
         self.idx = idx
 
