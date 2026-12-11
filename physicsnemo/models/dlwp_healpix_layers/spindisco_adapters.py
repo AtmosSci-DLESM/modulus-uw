@@ -361,11 +361,19 @@ class SpinDiscoMaskedStem(nn.Module):
     distance only: with the mask rotated along, the stem commutes with rotations and mirrors.
 
     Drop-in for ``coupled_partial_conv.stem``: ``channel_masks`` is ``[C, F, H, W]`` with 1 on valid pixels.
+    A channel whose mask is 1 everywhere (a coupled field with no land, such as the stratosphere's lowest layer
+    fed to the troposphere) passes through unchanged: it needs no filling, and a scalar smoothing would mix the
+    components of a wind pair without transporting their local frame. The encoder's first layer reads it with
+    its proper spin instead.
     """
 
     def __init__(self, channel_masks: torch.Tensor, cap_cells: float = 4.0, n_radial: int = 3, eps: float = 1.0e-6,
                  table_dtype=torch.float32, **padding_options):  # fmt: skip
         super().__init__()
+        masked = (channel_masks.flatten(1) < 1).any(1)
+        self.register_buffer("masked", masked.nonzero()[:, 0], persistent=False)
+        self.all_masked = bool(masked.all())
+        channel_masks = channel_masks[masked]
         n_ch, _, side, _ = channel_masks.shape
         cell = math.sqrt(4 * math.pi / (12 * side * side))
         self.tables = ConvTables(side, side, (cap_cells - 1e-3) * cell, n_radial, table_dtype)
@@ -388,9 +396,15 @@ class SpinDiscoMaskedStem(nn.Module):
         return torch.stack([x, torch.zeros_like(x)], dim=2)
 
     def forward(self, coupled: torch.Tensor) -> torch.Tensor:
-        n_batch, n_faces, n_ch, h, w = coupled.shape
+        if self.masked.numel() == 0:
+            return coupled
+        sub = coupled if self.all_masked else coupled.index_select(2, self.masked)
+        n_batch, n_faces, n_ch, h, w = sub.shape
         with torch.autocast(device_type=coupled.device.type, enabled=False):
-            x = _faces_to_pixels(coupled.reshape(n_batch * n_faces, n_ch, h, w).to(self.mask.dtype)) * self.mask
+            x = _faces_to_pixels(sub.reshape(n_batch * n_faces, n_ch, h, w).to(self.mask.dtype)) * self.mask
             wz = torch.stack([self.weight, torch.zeros_like(self.weight)], dim=-1).view(1, 1, n_ch, -1, 2)
             y = depthwise(self._pair(x), wz, self.tables, self.gate_idx, self.spin, self.target)[0, :, :, 0]
-            return _pixels_to_faces(y * self.norm, h, w).view(n_batch, n_faces, n_ch, h, w)
+            y = _pixels_to_faces(y * self.norm, h, w).view(n_batch, n_faces, n_ch, h, w)
+        if self.all_masked:
+            return y
+        return coupled.index_copy(2, self.masked, y.to(coupled.dtype))
