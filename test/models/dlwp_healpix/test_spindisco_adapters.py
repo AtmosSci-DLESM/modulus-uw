@@ -115,3 +115,20 @@ def test_masked_stem():
             moved = moved.double()
             moved.weight.copy_(stem.weight)
             assert (moved(t(x)) - t(y)).abs().max() < 1e-10, op
+
+
+def test_masked_stem_passes_unmasked_channels():
+    """A channel with an all-ones mask is returned unchanged; the masked channels match a stem built on them alone."""
+    torch.manual_seed(0)
+    sea = (torch.rand(1, 12, NSIDE, NSIDE, dtype=torch.float64) > 0.4).double()
+    mask = torch.cat([sea, torch.ones_like(sea), sea, torch.ones_like(sea)])  # channels 1 and 3 unmasked
+    stem = SpinDiscoMaskedStem(mask, table_dtype=torch.float64).double()
+    alone = SpinDiscoMaskedStem(mask[[0, 2]], table_dtype=torch.float64).double()
+    assert stem.weight.shape == alone.weight.shape
+    with torch.no_grad():
+        stem.weight.add_(0.3 * torch.randn_like(stem.weight))
+        alone.weight.copy_(stem.weight)
+        x = torch.randn(3, 12, 4, NSIDE, NSIDE, dtype=torch.float64)
+        y = stem(x)
+    assert torch.equal(y[:, :, [1, 3]], x[:, :, [1, 3]])
+    assert torch.equal(y[:, :, [0, 2]], alone(x[:, :, [0, 2]]))
