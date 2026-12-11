@@ -497,6 +497,35 @@ def test_WeightedCRPSLoss_one_member_zero_and_matches_mae(device):
 
 
 @pytest.mark.parametrize("device", ["cuda:0", "cpu"])
+@pytest.mark.parametrize("n_members", [2, 3])
+def test_WeightedCRPSLoss_alpha1_is_fair_crps_and_inputs_untouched(device, n_members):
+    """alpha=1 is the unbiased (fair) kernel CRPS per channel, and the loss does not mutate its inputs."""
+    if device.startswith("cuda") and not torch.cuda.is_available():
+        pytest.skip("CUDA not available")
+    from physicsnemo.metrics.general.crps import kcrps
+
+    b, f, t, c, h, w = 2, 12, 2, 3, 8, 8
+    weights = [1.0, 2.0, 0.5]
+    loss_fn = WeightedCRPSLoss(weights=weights, n_members=n_members, alpha=1.0)
+    loss_fn.setup(trainer_helper(output_variables=[f"var{i}" for i in range(c)], device=device))
+
+    torch.manual_seed(2)
+    pred = torch.randn(n_members, b, f, t, c, h, w, device=device)
+    target = torch.randn(b, f, t, c, h, w, device=device)
+    prediction = pred.reshape(n_members * b, f, t, c, h, w)
+    pred_before, target_before = prediction.clone(), target.clone()
+
+    per_channel = loss_fn(prediction, target, average_channels=False)
+
+    wt = torch.tensor(weights, device=device)
+    fair = kcrps(pred * wt[:, None, None], target * wt[:, None, None], dim=0, biased=False)
+    expected = fair.mean(dim=(0, 1, 2, 4, 5))
+    assert torch.allclose(per_channel, expected, rtol=1e-4, atol=1e-5)
+    assert torch.equal(prediction, pred_before)
+    assert torch.equal(target, target_before)
+
+
+@pytest.mark.parametrize("device", ["cuda:0", "cpu"])
 @pytest.mark.parametrize("patch_size", [3, 5])
 @pytest.mark.parametrize("hpx_padding_mode", ["earth2grid", "karlbauer", "isolatitude"])
 @pytest.mark.parametrize("enable_nhwc", [True, False])
