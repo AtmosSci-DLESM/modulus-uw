@@ -87,6 +87,15 @@ class ConvTables(nn.Module):
                 persistent=False,
             )
 
+    def _apply(self, fn, recurse=True):
+        # The fused kernels read the tables as contiguous arrays. A memory-format conversion of the model
+        # (``model.to(memory_format=torch.channels_last)``, as train.py does with ``model.enable_nhwc``) would
+        # reorder the 4-D ``kern`` in memory and silently change the operator, so restore the layout afterwards.
+        super()._apply(fn, recurse)
+        for name, buf in self._buffers.items():
+            self._buffers[name] = buf.contiguous()
+        return self
+
 
 class Gate:
     """Gate values ``g [G, J, 2]`` (complex pairs), ``even [G, Je]`` (real, for channel mixing) and ``idx [P]``."""
