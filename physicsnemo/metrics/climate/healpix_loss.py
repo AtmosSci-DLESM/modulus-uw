@@ -588,8 +588,8 @@ class WeightedCRPSLoss(th.nn.MSELoss):
         target = target.to(th.float32)
         
         # Apply channel weights across channel dims
-        prediction *= self.loss_weights[None, None, None, None, :, None, None]
-        target *= self.loss_weights[None, None, None, :, None, None]
+        prediction = prediction * self.loss_weights[None, None, None, None, :, None, None]
+        target = target * self.loss_weights[None, None, None, :, None, None]
 
         if n == 1:
             # Skill-only MAE collapse (no pairwise spread)
@@ -937,8 +937,8 @@ class WeightedCRPSLossSpectral(th.nn.MSELoss):
         target = target.to(th.float32)
 
         # Apply channel weights across channel dims
-        prediction *= self.loss_weights[None, None, None, None, :, None, None]
-        target *= self.loss_weights[None, None, None, :, None, None]
+        prediction = prediction * self.loss_weights[None, None, None, None, :, None, None]
+        target = target * self.loss_weights[None, None, None, :, None, None]
 
         if n == 2:
             # Use faster explicit implementation
@@ -1144,8 +1144,8 @@ class SpreadSkillRatioLoss(th.nn.MSELoss):
         target = target.to(th.float32)
 
         # Apply channel weights before computing spread and skill.
-        prediction *= self.loss_weights[None, None, None, None, :, None, None]
-        target *= self.loss_weights[None, None, None, :, None, None]
+        prediction = prediction * self.loss_weights[None, None, None, None, :, None, None]
+        target = target * self.loss_weights[None, None, None, :, None, None]
 
         spread_field = prediction.std(dim=0)
         spread = spread_field.mean(dim=(0, 1, 2, 4, 5))

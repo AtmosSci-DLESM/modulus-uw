@@ -642,3 +642,22 @@ def test_spectral_input_noise_keeps_bounded_channel_mean_by_default(spectrum_pat
     q = out[:, :, :, 3]
     assert q.min().item() >= floor - 1e-6
     assert torch.allclose(q.mean(dim=(1, 3, 4)), state[:, :, :, 3].mean(dim=(1, 3, 4)), atol=1e-5)
+
+
+def test_fed_back_state_tiles_truth_over_folded_ensemble_members():
+    """With n members folded into the batch (member-major), each member's error is against its own sample's truth."""
+    from types import SimpleNamespace
+
+    seen = {}
+
+    def record(state, err):
+        seen["err"] = err
+        return state
+
+    b, n, c = 2, 2, 3
+    truth = torch.randn(b, 12, 2, c, 4, 4)
+    stub = SimpleNamespace(window_noise=record, training=True, _train_target=truth, input_channels=c)
+    prev = truth[:, :, :1].repeat(n, 1, 1, 1, 1, 1) + 1.0  # every member is off its truth by exactly 1
+    HEALPixRecUNet._fed_back_state(stub, prev, step=1, level=None)
+    assert seen["err"].shape == prev.shape
+    assert torch.allclose(seen["err"], torch.ones_like(prev))
