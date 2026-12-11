@@ -222,6 +222,24 @@ def test_fused_kernel_matches_reference(nside_out, nside_in, cells):
         assert float((y32.double() - y64).abs().max() / y64.abs().max()) < 2e-5
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="the fused kernel needs CUDA")
+def test_tables_stay_contiguous_under_channels_last():
+    """A model moved to channels-last memory (train.py with ``model.enable_nhwc``) computes the same operator:
+    the fused kernel reads the 4-D ``kern`` table as a contiguous array."""
+    torch.manual_seed(0)
+    dev = torch.device("cuda")
+    tables = ConvTables(NSIDE, NSIDE, 4.0 * math.sqrt(4 * math.pi / (12 * NSIDE**2)), 3).to(dev)
+    spin = torch.tensor([0, 1, 2, 0], dtype=torch.int32, device=dev)
+    ring = torch.from_numpy(ring_index(face_centres(NSIDE)[0])[0]).to(dev)
+    targets = torch.tensor((0,), dtype=torch.int32, device=dev)
+    x = torch.randn(tables.n_in, 2, 2, 4, device=dev)
+    wz = torch.randn(int(ring.max()) + 1, 1, 4, 3, 2, device=dev)
+    y = depthwise(x, wz, tables, ring, spin, targets)
+    tables.to(memory_format=torch.channels_last)
+    assert tables.kern.is_contiguous()
+    assert torch.equal(depthwise(x, wz, tables, ring, spin, targets), y)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="the Triton level product needs CUDA")
 def test_level_linear_matches_reference():
     """The per-level channel product (Triton path for several levels) against float64 on a strided channel slice,
