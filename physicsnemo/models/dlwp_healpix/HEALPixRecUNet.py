@@ -247,7 +247,12 @@ class HEALPixRecUNet(Module):
         """Prognostic state fed to rollout step ``step >= 1``, perturbed in training mode."""
         state = prev_out[:, :, :, : self.input_channels]
         if self.window_noise is not None and self.training and self._train_target is not None:
-            err = state - self._train_target[:, :, step - 1 : step, : self.input_channels]
+            truth = self._train_target[:, :, step - 1 : step, : self.input_channels]
+            if state.shape[0] != truth.shape[0]:
+                # Ensemble members are folded into the batch member-major (the trainer repeats each input
+                # ``n_members`` times), while the bound truth keeps one copy per sample.
+                truth = truth.repeat(state.shape[0] // truth.shape[0], 1, 1, 1, 1, 1)
+            err = state - truth
             return self.window_noise(state, err)
         return self._perturb_state(state, level)
 
