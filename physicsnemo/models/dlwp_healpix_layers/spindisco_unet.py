@@ -39,9 +39,10 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 
 from .spindisco_geometry import conv_tables, face_centres, ring_index, unit_vector
-from .spindisco_kernels import depthwise
+from .spindisco_kernels import depthwise, level_linear
 
 SPINS = (0, 1, 2)
 
@@ -106,25 +107,6 @@ def _gate_std(n_gates: int) -> torch.Tensor:
     return torch.tensor([1.0] + [0.2] * (n_gates - 1))
 
 
-def _level_linear(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
-    """``x [P, B, 2, L * c]`` times ``weight [L, o, c]`` -> ``[P, B, 2, L, o]``, each level
-    group with its own matrix.
-
-    Run as a grouped 1x1 convolution on the channels-last view ``[1, L c, P, 2 B]`` of the
-    same memory. cuBLAS is slow on the weight gradient of the equivalent (batched) matrix
-    product, whose output is tiny and whose summed dimension is the pixel count: 2x slower
-    for one group, 3-10x for nine.
-    """
-    n_levels, n_out, n_in = weight.shape
-    n_pix, n_rest = x.shape[0], x.shape[1] * x.shape[2]
-    y = F.conv2d(
-        x.reshape(1, n_pix, n_rest, n_levels * n_in).permute(0, 3, 1, 2),
-        weight.reshape(n_levels * n_out, n_in, 1, 1),
-        groups=n_levels,
-    )
-    return y.permute(0, 2, 3, 1).reshape(*x.shape[:3], n_levels, n_out)
-
-
 class DepthwiseMix(nn.Module):
     def __init__(
         self,
@@ -178,18 +160,20 @@ class DepthwiseMix(nn.Module):
 
     def forward(self, x: torch.Tensor, gate: Gate) -> torch.Tensor:
         """``x [P_in, B, 2, L * sum(cin)]`` -> ``[P_out, B, 2, L * sum(cout)]``."""
+        rms = None
         if self.gamma is not None:
-            # HEALPix pixels have equal area, so the plain mean over pixels is the area mean of |z|^2.
+            # RMS norm per sample and channel. HEALPix pixels have equal area, so the plain mean over pixels is the
+            # area mean of |z|^2. The convolution applies the scale to its input, so no normalised copy is stored.
             ms = x.square().sum(2).mean(0)
-            x = x * (self.gamma * torch.rsqrt(ms + self.eps))[None, :, None, :]
+            rms = self.gamma * torch.rsqrt(ms + self.eps)
         wz = torch.einsum("gjr,ctjk->gtckr", gate.g, self.dw)
-        y = depthwise(x, wz, self.tables, gate.idx, self.spin, self.target_spin)
+        y = depthwise(x, wz, self.tables, gate.idx, self.spin, self.target_spin, rms)
         n_pix, n_batch = y.shape[1], y.shape[2]
         scale = gate.even[gate.idx].view(n_pix, 1, 1, 1, 1, -1)
         outs = []
         for i, mix in enumerate(self.mix):
             n_lev, n_out, n_even, c = mix.shape
-            z = _level_linear(y[i], mix.reshape(n_lev, n_out * n_even, c))
+            z = level_linear(y[i], mix.reshape(n_lev, n_out * n_even, c))
             outs.append(
                 (z.view(n_pix, n_batch, 2, n_lev, n_out, n_even) * scale).sum(-1)
             )
@@ -236,8 +220,8 @@ class PointMix(nn.Module):
         for s, lin in zip(self.spins, self.lin):
             off = sum(self.cin[:s])
             n_lev, n_out, n_gates, c = lin.shape
-            z = _level_linear(
-                xl[..., off : off + c].flatten(3),
+            z = level_linear(
+                xl[..., off : off + c],
                 lin.reshape(n_lev, n_out * n_gates, c),
             )
             z = z.view(n_pix, n_batch, 2, n_lev, n_out, n_gates)
@@ -348,16 +332,22 @@ class Block(nn.Module):
         )
         self.ls = nn.Parameter(torch.full((n_levels * sum(self.c),), ls_init))
 
-    def forward(self, x: torch.Tensor, gate: Gate) -> torch.Tensor:
-        h = self.act(self.conv(x, gate))
+    def _tail(self, h: torch.Tensor) -> torch.Tensor:
+        h = self.act(h)
         hl = h.view(*h.shape[:3], self.n_levels, sum(self.act.out))
         outs, off = [], 0
         for s, lin in zip(SPINS, self.lin2):
-            outs.append(
-                _level_linear(hl[..., off : off + self.act.out[s]].flatten(3), lin)
-            )
+            outs.append(level_linear(hl[..., off : off + self.act.out[s]], lin))
             off += self.act.out[s]
-        return x + self.ls * torch.cat(outs, -1).flatten(3)
+        return self.ls * torch.cat(outs, -1).flatten(3)
+
+    def forward(self, x: torch.Tensor, gate: Gate) -> torch.Tensor:
+        h = self.conv(x, gate)
+        if not torch.is_grad_enabled():
+            return x + self._tail(h)
+        # The activation and the output map are recomputed from h in the backward pass: they are cheap next to the
+        # convolution, and storing their intermediates took about 8 of the 14 activation-sized tensors a block kept.
+        return x + checkpoint(self._tail, h, use_reentrant=False)
 
 
 class VerticalMix(nn.Module):
@@ -376,10 +366,12 @@ class VerticalMix(nn.Module):
         taps = F.pad(xl, (0, 0, 1, 1))  # zero level above the top and below the bottom
         outs, off = [], 0
         for ci, w in zip(self.c, self.w):
-            nb = torch.cat(
-                [taps[..., i : i + self.n_levels, off : off + ci] for i in range(3)], -1
+            # One product per tap on a shifted view of the padded levels: no concatenated copy of the three taps.
+            y = sum(
+                level_linear(taps[..., i : i + self.n_levels, off : off + ci], w[..., i * ci : (i + 1) * ci])
+                for i in range(3)
             )
-            outs.append(_level_linear(nb.flatten(3), w))
+            outs.append(y)
             off += ci
         return x + torch.cat(outs, -1).flatten(3)
 

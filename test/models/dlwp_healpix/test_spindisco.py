@@ -20,6 +20,7 @@ from physicsnemo.models.dlwp_healpix_layers.spindisco_geometry import (
 from physicsnemo.models.dlwp_healpix_layers.spindisco_kernels import (
     depthwise,
     depthwise_reference,
+    level_linear,
 )
 from physicsnemo.models.dlwp_healpix_layers.spindisco_unet import (
     ConvTables,
@@ -208,6 +209,42 @@ def test_fused_kernel_matches_reference(nside_out, nside_in, cells):
         y0 = depthwise(x32.detach(), wz32, t32, ring, spin, tgt)
         (gw0,) = torch.autograd.grad((y0 * probe.float()).sum(), wz32)
         assert float((gw0.double() - gw64).abs().max() / gw64.abs().max()) < 2e-5
+        # A per-sample, per-channel input scale (the RMS norm) is applied inside the operator: values and the
+        # gradients of x, the weights and the scale against the reference applied to the scaled input.
+        scale = (torch.rand(2, spin.numel(), dtype=torch.float64, device=dev) + 0.5).requires_grad_(True)
+        y64 = depthwise_reference(x * scale[None, :, None, :], wz, t64, ring, spin, tgt)
+        ref = torch.autograd.grad((y64 * probe).sum(), (x, wz, scale))
+        s32 = scale.detach().float().requires_grad_(True)
+        y32 = depthwise(x32, wz32, t32, ring, spin, tgt, s32)
+        got = torch.autograd.grad((y32 * probe.float()).sum(), (x32, wz32, s32))
+        for name, a, b in zip(("grad x", "grad w", "grad scale"), got, ref):
+            assert float((a.double() - b).abs().max() / b.abs().max()) < 2e-5, (name, targets)
+        assert float((y32.double() - y64).abs().max() / y64.abs().max()) < 2e-5
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="the Triton level product needs CUDA")
+def test_level_linear_matches_reference():
+    """The per-level channel product (Triton path for several levels) against float64 on a strided channel slice,
+    with gradients; its weight gradient is bitwise reproducible."""
+    torch.manual_seed(0)
+    dev = torch.device("cuda")
+    n_lev, n_out, n_in = 4, 7, 5
+    full = torch.randn(300, 3, 2, n_lev, n_in + 6, device=dev)
+    x = full[..., 2 : 2 + n_in].requires_grad_(False)  # a channel slice: strided rows
+    xr = x.detach().clone().requires_grad_(True)
+    w = torch.randn(n_lev, n_out, n_in, device=dev, requires_grad=True)
+    y = level_linear(xr, w)
+    y64 = torch.einsum("pbslc,loc->pbslo", xr.double(), w.double())
+    probe = torch.randn_like(y)
+    gx, gw = torch.autograd.grad((y * probe).sum(), (xr, w))
+    x64, w64 = xr.detach().double().requires_grad_(True), w.detach().double().requires_grad_(True)
+    gx64, gw64 = torch.autograd.grad((torch.einsum("pbslc,loc->pbslo", x64, w64) * probe.double()).sum(), (x64, w64))
+    for name, a, b in (("y", y, y64), ("grad x", gx, gx64), ("grad w", gw, gw64)):
+        assert float((a.double() - b).abs().max() / b.abs().max()) < 1e-5, name
+    y_slice = level_linear(x, w.detach())
+    assert torch.equal(y_slice, level_linear(x.contiguous(), w.detach()))
+    gw2 = torch.autograd.grad((level_linear(xr, w) * probe).sum(), w)[0]
+    assert torch.equal(gw, gw2)
 
 
 if __name__ == "__main__":
