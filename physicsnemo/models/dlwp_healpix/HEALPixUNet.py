@@ -30,6 +30,10 @@ from physicsnemo.models.dlwp_healpix_layers import (
 from physicsnemo.models.dlwp_healpix_layers.coupled_partial_conv import (
     build_coupled_partial_conv_stem,
 )
+from physicsnemo.models.dlwp_healpix_layers.reflection_ops import (
+    apply_channel_order,
+    resolve_reflection_equivariance_mode,
+)
 from physicsnemo.models.meta import ModelMetaData
 from physicsnemo.models.module import Module
 
@@ -71,16 +75,21 @@ class HEALPixUNet(Module):
         enable_nhwc: bool = False,
         couplings: list = [],
         residual_prediction: bool = False,
+        fp32_residual_state: bool = False,
         couplings_time_first: bool = True,
+        input_noise: DictConfig | None = None,
+        window_noise: DictConfig | None = None,
         constraints: list[DictConfig] = None,
         hpx_padding_mode: str | None = None,
         compile_padding: bool = False,
         nside: Sequence[int] = (64, 32, 16),
         enforce_reflectional_equivariance: bool = False,
+        reflection_equivariance_mode: str | None = None,
         odd_prognostic_variables: Sequence[str] = None,
         odd_diagnostic_variables: Sequence[str] = None,
         odd_constants: Sequence[str] = None,
         odd_coupled_variables: Sequence[str] = None,
+        odd_fraction: float = 0.25,
         channels: Sequence[str] = None,
         output_channel_names: Sequence[str] = None,
         constants: Sequence[str] = None,
@@ -120,8 +129,23 @@ class HEALPixUNet(Module):
             sequence of dictionaries that describe coupling mechanisms
         residual_prediction: bool, optional
             If the model should predict the residual between the input and the output. Default: False
+        fp32_residual_state: bool, optional
+            Form the residual sum and the diagnostics in at least fp32 instead of the autocast
+            dtype, as in ``HEALPixRecUNet``: under bf16 autocast an in-place residual add rounds
+            the carried state to bf16 every step, which drops small increments and makes long
+            rollouts drift. The convolutions stay in the autocast dtype. Default: False.
         couplings_time_first: bool, optional
             Whether coupled data is in [T, B, C, F, H, W] rather than [B, F, T, C, H, W] format
+        input_noise: DictConfig, optional
+            Hydra instantiable noise layer (e.g. ``SpectralInputNoise``) that perturbs the prognostic
+            state fed to each model step, in training mode only: the initial state once and every
+            fed-back prediction with a fresh draw. Targets and returned predictions stay clean.
+            Default None adds no noise.
+        window_noise: DictConfig, optional
+            Hydra instantiable layer (``WindowErrorSwap`` or ``WindowSpectralNoise``) that perturbs the
+            state fed to steps >= 1 with the previous step's error against the truth of the same
+            training window, which the trainer binds through ``bind_train_targets``. In training mode
+            it replaces ``input_noise`` at those steps. Default None.
         constraints: list[DictConfig], optional
             List of hydra instantiable DictConfigs specifying constraints 
             (e.g., nonnegativity) to be applied to the model outputs
@@ -138,6 +162,16 @@ class HEALPixUNet(Module):
         enable_healpixpad: bool, optional
             Deprecated. When ``hpx_padding_mode`` is omitted, ``False`` maps to ``karlbauer``
             and ``True`` to ``earth2grid`` (legacy configs). Prefer ``hpx_padding_mode``.
+        reflection_equivariance_mode: str, optional
+            Hard Z2 equatorial reflection equivariance, with the same meaning as in
+            ``HEALPixRecUNet``: ``off`` (default when omitted), ``structural``
+            (ReflectionSteerable layers, one forward per step) or ``averaged``
+            (twin-forward average of the outputs). ``enforce_reflectional_equivariance=True``
+            selects ``averaged`` when the mode is omitted.
+        enforce_reflectional_equivariance: bool, optional
+            Legacy flag; ``True`` maps to ``averaged`` when the mode is omitted/``off``.
+        odd_fraction: float, optional
+            Fraction of latent channels typed odd under reflection (structural mode only).
         odd_coupled_variables: sequence of str, optional
             Coupled variable names that flip sign under equatorial reflection; wired
             into the partial-conv stem as odd channels (even kernel, zero bias).
@@ -181,6 +215,7 @@ class HEALPixUNet(Module):
         self.channel_dim = 2  # Now 2 with [B, F, C*T, H, W]. Was 1 in old data format with [B, T*C, F, H, W]
         self.enable_nhwc = enable_nhwc
         self.residual_prediction = residual_prediction
+        self.fp32_residual_state = fp32_residual_state
         self.couplings_time_first = couplings_time_first
         self.hpx_padding_mode = hpx_padding_mode
         self.compile_padding = compile_padding
@@ -190,10 +225,17 @@ class HEALPixUNet(Module):
         self.odd_diagnostic_variables = odd_diagnostic_variables
         self.odd_constants = odd_constants
         self.odd_coupled_variables = odd_coupled_variables
+        self.odd_fraction = odd_fraction
         self.channels = channels
         self.output_channel_names = output_channel_names
         self.constants = constants
         self.scaling = scaling
+
+        self.reflection_equivariance_mode = resolve_reflection_equivariance_mode(
+            reflection_equivariance_mode, enforce_reflectional_equivariance
+        )
+        # The twin-forward code below keys off the legacy flag.
+        self.enforce_reflectional_equivariance = self.reflection_equivariance_mode == "averaged"
 
         if len(encoder["n_channels"]) != len(decoder["n_channels"]):
             raise ValueError(
@@ -296,6 +338,22 @@ class HEALPixUNet(Module):
                 f"{self.output_time_dim} and {self.input_time_dim})"
             )
 
+        structural_kwargs_enc = {}
+        structural_kwargs_dec = {}
+        if self.reflection_equivariance_mode == "structural":
+            # The structural channel layout (odd indices over time, constants and couplings, and
+            # the even-first permutation) is the RecUNet's; both classes share one implementation.
+            # It only reads attributes both models define.
+            from physicsnemo.models.dlwp_healpix.HEALPixRecUNet import HEALPixRecUNet
+
+            HEALPixRecUNet._setup_reflection_channel_indices(self)
+            structural_kwargs_enc = dict(
+                structural_input_even=int(self.structural_input_n_even), odd_fraction=self.odd_fraction
+            )
+            structural_kwargs_dec = dict(
+                structural_output_even=int(self.structural_output_n_even), odd_fraction=self.odd_fraction
+            )
+
         # Build the model layers
         self.fold = HEALPixFoldFaces(enable_nhwc=self.enable_nhwc)
         self.unfold = HEALPixUnfoldFaces(num_faces=12)
@@ -306,6 +364,7 @@ class HEALPixUNet(Module):
             hpx_padding_mode=self.hpx_padding_mode,
             compile_padding=self.compile_padding,
             nside=self.nside,
+            **structural_kwargs_enc,
         )
         self.decoder = instantiate(
             config=decoder,
@@ -314,6 +373,7 @@ class HEALPixUNet(Module):
             hpx_padding_mode=self.hpx_padding_mode,
             compile_padding=self.compile_padding,
             nside=self.nside,
+            **structural_kwargs_dec,
         )
 
         self.coupled_partial_conv_stem = build_coupled_partial_conv_stem(
@@ -326,8 +386,66 @@ class HEALPixUNet(Module):
             odd_coupled_variables=self.odd_coupled_variables,
         )
 
+        self._structural_needs_sin_lat_gate = False
+        if self.reflection_equivariance_mode == "structural":
+            from physicsnemo.models.dlwp_healpix_layers.reflection_ops import compute_sin_lat_faces
+
+            # Only materialize sin_lat gates when some layer opts into cross-parity 1x1.
+            self._structural_needs_sin_lat_gate = any(
+                getattr(m, "needs_sin_lat", False)
+                for m in list(self.encoder.modules()) + list(self.decoder.modules())
+            )
+            if self._structural_needs_sin_lat_gate:
+                for ns in self.nside:
+                    self.register_buffer(
+                        f"sin_lat_nside_{ns}", compute_sin_lat_faces(int(ns)), persistent=False
+                    )
+
         self.constraints = None
         self.set_constraints(constraints)
+
+        self.input_noise = instantiate(input_noise) if input_noise is not None else None
+        # Noise built from the previous step's error inside the same training window. It needs the
+        # truth of the window, which the trainer binds with ``bind_train_targets`` (a static tensor,
+        # so a captured graph sees every batch).
+        self.window_noise = instantiate(window_noise) if window_noise is not None else None
+        self._train_target = None
+
+    def bind_train_targets(self, target: th.Tensor) -> None:
+        """Training truth ``[B, F, T, C, H, W]`` (normalized), read by ``window_noise``; bind a static tensor for graph capture."""
+        self._train_target = target
+
+    def _fed_back_state(self, prev_out: th.Tensor, step: int, level) -> th.Tensor:
+        """Prognostic state fed to step ``step >= 1``, perturbed in training mode."""
+        state = prev_out[:, :, :, : self.input_channels]
+        if self.window_noise is not None and self.training and self._train_target is not None:
+            truth = self._train_target[:, :, step - 1 : step, : self.input_channels]
+            if state.shape[0] != truth.shape[0]:
+                # Ensemble members are folded into the batch member-major (the trainer repeats each
+                # input ``n_members`` times), while the bound truth keeps one copy per sample.
+                truth = truth.repeat(state.shape[0] // truth.shape[0], 1, 1, 1, 1, 1)
+            return self.window_noise(state, state - truth)
+        return self._perturb_state(state, level)
+
+    def _perturb_state(self, state: th.Tensor, level=None) -> th.Tensor:
+        """Apply ``input_noise`` to a prognostic state; identity when absent or not training."""
+        if self.input_noise is None or not self.training:
+            return state
+        # ``level`` is only set for online noise; a noise layer without that argument is called as before.
+        if level is None:
+            return self.input_noise(state)
+        return self.input_noise(state, level=level)
+
+    def _sin_lat_gates_for_batch(self, batch_faces: int) -> list | None:
+        """sin_lat folded tensors at each encoder nside, or ``None`` when no layer needs them."""
+        if not self._structural_needs_sin_lat_gate:
+            return None
+        from physicsnemo.models.dlwp_healpix_layers.reflection_ops import expand_sin_lat_folded
+
+        return [expand_sin_lat_folded(getattr(self, f"sin_lat_nside_{ns}"), batch_faces) for ns in self.nside]
+
+    def reset(self, reset_mode: str = None):
+        """No-op: the UNet carries no state between forwards. Lets callers treat it like ``HEALPixRecUNet``."""
 
     @property
     def integration_steps(self):
@@ -498,6 +616,11 @@ class HEALPixUNet(Module):
             ),
         )
 
+        if self.fp32_residual_state:
+            # Both the decoder output and the residual input pass through here, so the residual add
+            # runs in at least fp32. Promotion keeps an fp64 model in fp64.
+            res = res.to(th.promote_types(res.dtype, th.float32))
+
         return res
 
     def set_constraints(self, constraints: list[DictConfig] = None):
@@ -557,7 +680,7 @@ class HEALPixUNet(Module):
 
         return x
 
-    def forward(self, inputs: Sequence, output_only_last=False, conditions_cln: Sequence=None) -> th.Tensor:
+    def forward(self, inputs: Sequence, output_only_last=False, conditions_cln: Sequence=None, spatial_noise=None) -> th.Tensor:
         """
         Forward pass of the HEALPixUnet
 
@@ -575,11 +698,18 @@ class HEALPixUNet(Module):
             number of conditions, and B is the batch size. It is expected that the inputs have a leading dimension of Cond*B (e.g., data
             for different ensmble members/conditions has been duplicated along this dimension). The sequence should have length equal to
             the model's `n_integration_steps` attribute.
+        spatial_noise: Sequence, optional
+            Per-step spatial noise for the encoder, one entry per integration step.
         Returns
         -------
         th.Tensor: Predicted outputs
         """
         outputs = []
+        # One draw on the initial state; online noise draws its per-sample level once per window.
+        level = None
+        if self.input_noise is not None and self.training and getattr(self.input_noise, "online", None):
+            level = self.input_noise.draw_level(inputs[0].shape[0], inputs[0].device)
+        inputs = [self._perturb_state(inputs[0], level)] + list(inputs[1:])
         for step in range(self.integration_steps):
             if step == 0:
                 if len(self.couplings) > 0:
@@ -591,14 +721,14 @@ class HEALPixUNet(Module):
             else:
                 if len(self.couplings) > 0:
                     input_tensor = self._reshape_inputs(
-                        [outputs[-1][:, :, :, :self.input_channels]]
+                        [self._fed_back_state(outputs[-1], step, level)]
                         + list(inputs[1:3])
                         + [inputs[3][step]],
                         step
                     )
                 else:
                     input_tensor = self._reshape_inputs(
-                        [outputs[-1][:, :, :, :self.input_channels]]
+                        [self._fed_back_state(outputs[-1], step, level)]
                         + list(inputs[1:]),
                         step
                     )
@@ -610,10 +740,24 @@ class HEALPixUNet(Module):
             else:
                 kwargs = {}
 
-            encodings = self.encoder(input_tensor, **kwargs)
-            decodings = self.decoder(encodings, **kwargs)
+            # Per-step spatial noise feeds the encoder only.
+            encoder_kwargs = dict(kwargs)
+            if spatial_noise is not None:
+                encoder_kwargs["spatial_noise"] = spatial_noise[step]
 
-            # Forward through model again with reflected input and original hidden states
+            input_for_residual = input_tensor
+            if self.reflection_equivariance_mode == "structural":
+                input_tensor = apply_channel_order(input_tensor, self.structural_in_order)
+                enc_gates = self._sin_lat_gates_for_batch(input_tensor.shape[0])
+                dec_gates = list(reversed(enc_gates)) if enc_gates is not None else None
+                encodings = self.encoder(input_tensor, sin_lat_gate=enc_gates, **encoder_kwargs)
+                decodings = self.decoder(encodings, sin_lat_gate=dec_gates, **kwargs)
+                decodings = apply_channel_order(decodings, self.structural_out_inverse)
+            else:
+                encodings = self.encoder(input_tensor, **encoder_kwargs)
+                decodings = self.decoder(encodings, **kwargs)
+
+            # Forward through model again with reflected input
             if self.enforce_reflectional_equivariance:
 
                 # Forward through model with reflected input
@@ -629,7 +773,7 @@ class HEALPixUNet(Module):
             combined = self._reshape_outputs(decodings)
             prognostics = combined[:, :, :, : self.input_channels]
             orig_input = self._reshape_outputs(
-                input_tensor[:, : self.input_channels * self.input_time_dim]
+                input_for_residual[:, : self.input_channels * self.input_time_dim]
             )
             if self.residual_prediction:
                 # this is a view of combined which already holds [prognostics|diagnostics]
