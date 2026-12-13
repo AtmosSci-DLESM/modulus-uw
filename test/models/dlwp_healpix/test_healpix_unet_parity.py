@@ -99,6 +99,7 @@ def test_structural_unet_matches_recunet_without_gru():
     assert y_unet.shape == (2, 12, steps, 3, 8, 8)
     th.testing.assert_close(y_unet, y_rec, rtol=0, atol=0)
     unet.reset()  # no-op, callable like the RecUNet's
+    assert unet.presteps == 0
 
 
 def test_structural_unet_is_reflection_equivariant():
