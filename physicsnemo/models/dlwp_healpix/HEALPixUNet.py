@@ -212,6 +212,9 @@ class HEALPixUNet(Module):
         self.decoder_input_channels = decoder_input_channels
         self.input_time_dim = input_time_dim
         self.output_time_dim = output_time_dim
+        # Stored for callers that read it on either UNet class (input history length); the UNet itself
+        # has no hidden state to warm up, so it does not use presteps.
+        self.presteps = presteps
         self.channel_dim = 2  # Now 2 with [B, F, C*T, H, W]. Was 1 in old data format with [B, T*C, F, H, W]
         self.enable_nhwc = enable_nhwc
         self.residual_prediction = residual_prediction
