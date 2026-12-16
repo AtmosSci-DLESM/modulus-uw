@@ -71,6 +71,7 @@ class HEALPixUNet(Module):
         decoder_input_channels: int,
         input_time_dim: int,
         output_time_dim: int,
+        step_output_frames: int | None = None,
         presteps: int = 0,
         enable_nhwc: bool = False,
         couplings: list = [],
@@ -119,6 +120,14 @@ class HEALPixUNet(Module):
             number of time steps in the input array
         output_time_dim: int
             number of time steps in the output array
+        step_output_frames: int, optional
+            Frames one model step emits, independent of ``input_time_dim`` (the frames one step
+            reads). Each step after the first reads the last ``input_time_dim`` frames of the
+            previous input window followed by the previous step's output, so any pairing runs as a
+            sliding window: ``input_time_dim=2, step_output_frames=1`` maps (t-1, t0) to t+1, then
+            (t0, t+1) to t+2. ``output_time_dim`` must be a multiple of it. ``None`` (default) keeps
+            block stepping: ``input_time_dim`` frames out per step, or one frame for a diagnostic
+            model (``output_time_dim == 1 < input_time_dim``).
         presteps: int, optional
             number of model steps to initialize recurrent states. default: 0
         enable_nhwc: bool, optional
@@ -212,6 +221,26 @@ class HEALPixUNet(Module):
         self.decoder_input_channels = decoder_input_channels
         self.input_time_dim = input_time_dim
         self.output_time_dim = output_time_dim
+        if step_output_frames is None:
+            # Block stepping: each step emits as many frames as it reads (one for a diagnostic model).
+            self.is_diagnostic = self.output_time_dim == 1 and self.input_time_dim > 1
+            if not self.is_diagnostic and (self.output_time_dim % self.input_time_dim != 0):
+                raise ValueError(
+                    f"'output_time_dim' must be a multiple of 'input_time_dim' (got "
+                    f"{self.output_time_dim} and {self.input_time_dim})"
+                )
+            self.step_output_frames = 1 if self.is_diagnostic else self.input_time_dim
+        else:
+            if step_output_frames < 1 or self.output_time_dim % step_output_frames != 0:
+                raise ValueError(
+                    f"'output_time_dim' must be a positive multiple of 'step_output_frames' (got "
+                    f"{self.output_time_dim} and {step_output_frames})"
+                )
+            self.is_diagnostic = False
+            self.step_output_frames = int(step_output_frames)
+        if window_noise is not None and self.step_output_frames != self.input_time_dim:
+            # Window noise compares the fed-back state with one truth frame per step.
+            raise NotImplementedError("window_noise needs step_output_frames == input_time_dim")
         # Stored for callers that read it on either UNet class (input history length); the UNet itself
         # has no hidden state to warm up, so it does not use presteps.
         self.presteps = presteps
@@ -280,8 +309,8 @@ class HEALPixUNet(Module):
                             f"Odd diagnostic variable {v!r} not found in output_channel_names {out_names}"
                         )
 
-            # Decoder outputs are T * output_channels; expand odd indices over time.
-            t_out = 1 if (self.output_time_dim == 1 and self.input_time_dim > 1) else self.input_time_dim
+            # Decoder outputs are step_output_frames * output_channels; expand odd indices over time.
+            t_out = self.step_output_frames
             per = self.output_channels
             odd_out = []
             for t in range(t_out):
@@ -332,14 +361,6 @@ class HEALPixUNet(Module):
                     "were specified. The model will be reflectionally equivariant "
                     "only if all input variables are even scalars."
                 )
-
-        # Number of passes through the model, or a diagnostic model with only one output time
-        self.is_diagnostic = self.output_time_dim == 1 and self.input_time_dim > 1
-        if not self.is_diagnostic and (self.output_time_dim % self.input_time_dim != 0):
-            raise ValueError(
-                f"'output_time_dim' must be a multiple of 'input_time_dim' (got "
-                f"{self.output_time_dim} and {self.input_time_dim})"
-            )
 
         structural_kwargs_enc = {}
         structural_kwargs_dec = {}
@@ -419,7 +440,7 @@ class HEALPixUNet(Module):
         self._train_target = target
 
     def _fed_back_state(self, prev_out: th.Tensor, step: int, level) -> th.Tensor:
-        """Prognostic state fed to step ``step >= 1``, perturbed in training mode."""
+        """Prognostic input window ``prev_out`` fed to step ``step >= 1``, perturbed in training mode."""
         state = prev_out[:, :, :, : self.input_channels]
         if self.window_noise is not None and self.training and self._train_target is not None:
             truth = self._train_target[:, :, step - 1 : step, : self.input_channels]
@@ -429,6 +450,18 @@ class HEALPixUNet(Module):
                 truth = truth.repeat(state.shape[0] // truth.shape[0], 1, 1, 1, 1, 1)
             return self.window_noise(state, state - truth)
         return self._perturb_state(state, level)
+
+    def _next_window(self, state: th.Tensor, prev_out: th.Tensor) -> th.Tensor:
+        """Input window of the next step: the last ``input_time_dim`` frames of ``state`` then ``prev_out``.
+
+        With ``step_output_frames >= input_time_dim`` this is the tail of the previous output alone,
+        which for block stepping is the whole output, as a view.
+        """
+        prog = prev_out[:, :, :, : self.input_channels]
+        if self.step_output_frames >= self.input_time_dim:
+            return prog[:, :, prog.shape[2] - self.input_time_dim :]
+        keep = state[:, :, self.step_output_frames :]
+        return th.cat([keep.to(prog.dtype), prog], dim=2)
 
     def _perturb_state(self, state: th.Tensor, level=None) -> th.Tensor:
         """Apply ``input_noise`` to a prognostic state; identity when absent or not training."""
@@ -453,7 +486,8 @@ class HEALPixUNet(Module):
     @property
     def integration_steps(self):
         """Number of integration steps"""
-        return max(self.output_time_dim // self.input_time_dim, 1)
+        # A property: the trainer changes ``output_time_dim`` for its training window.
+        return max(self.output_time_dim // self.step_output_frames, 1)
 
     def _compute_input_channels(self) -> int:
         """Calculate total number of input channels in the model"""
@@ -474,7 +508,16 @@ class HEALPixUNet(Module):
 
     def _compute_output_channels(self) -> int:
         """Compute the total number of output channels in the model"""
-        return (1 if self.is_diagnostic else self.input_time_dim) * self.output_channels
+        return self.step_output_frames * self.output_channels
+
+    def _di_slice(self, step: int) -> slice:
+        """Decoder-input (insolation) frames read by ``step``: its ``input_time_dim`` input times.
+
+        The decoder inputs hold the window's input times followed by its output times, one frame
+        apart, so step ``k`` starts ``k * step_output_frames`` frames in.
+        """
+        start = step * self.step_output_frames
+        return slice(start, start + self.input_time_dim)
 
     def _reshape_inputs(self, inputs: Sequence, step: int = 0) -> th.Tensor:
         """
@@ -508,7 +551,7 @@ class HEALPixUNet(Module):
                 inputs[1][
                     :,
                     :,
-                    slice(step * self.input_time_dim, (step + 1) * self.input_time_dim),
+                    self._di_slice(step),
                     ...,
                 ].flatten(
                     start_dim=self.channel_dim, end_dim=self.channel_dim + 1
@@ -534,9 +577,7 @@ class HEALPixUNet(Module):
                     inputs[1][
                         :,
                         :,
-                        slice(
-                            step * self.input_time_dim, (step + 1) * self.input_time_dim
-                        ),
+                        self._di_slice(step),
                         ...,
                     ].flatten(
                         self.channel_dim, self.channel_dim + 1
@@ -571,7 +612,7 @@ class HEALPixUNet(Module):
                 inputs[1][
                     :,
                     :,
-                    slice(step * self.input_time_dim, (step + 1) * self.input_time_dim),
+                    self._di_slice(step),
                     ...,
                 ].flatten(
                     self.channel_dim, self.channel_dim + 1
@@ -587,7 +628,7 @@ class HEALPixUNet(Module):
 
         return res
 
-    def _reshape_outputs(self, outputs: th.Tensor) -> th.Tensor:
+    def _reshape_outputs(self, outputs: th.Tensor, time_dim: int | None = None) -> th.Tensor:
         """Returns a maultiple tensors to from the model decoder.
         Splits the time/channel dimensions.
 
@@ -595,8 +636,8 @@ class HEALPixUNet(Module):
         ----------
         inputs: Sequence
             list of expected input tensors (inputs, decoder_inputs, constants)
-        step: int, optional
-            step number in the sequence of integration_steps
+        time_dim: int, optional
+            Frames folded into the channel axis; default ``step_output_frames``.
 
         Returns
         -------
@@ -613,7 +654,7 @@ class HEALPixUNet(Module):
             shape=(
                 shape[0],
                 shape[1],
-                1 if self.is_diagnostic else self.input_time_dim,
+                self.step_output_frames if time_dim is None else time_dim,
                 -1,
                 *shape[3:],
             ),
@@ -702,8 +743,12 @@ class HEALPixUNet(Module):
         level = None
         if self.input_noise is not None and self.training and getattr(self.input_noise, "online", None):
             level = self.input_noise.draw_level(inputs[0].shape[0], inputs[0].device)
+        # Unperturbed input window of the current step; each step's noise is drawn on top of it.
+        clean_state = inputs[0]
         inputs = [self._perturb_state(inputs[0], level)] + list(inputs[1:])
         for step in range(self.integration_steps):
+            if step > 0:
+                clean_state = self._next_window(clean_state, outputs[-1])
             if step == 0:
                 if len(self.couplings) > 0:
                     input_tensor = self._reshape_inputs(
@@ -714,14 +759,14 @@ class HEALPixUNet(Module):
             else:
                 if len(self.couplings) > 0:
                     input_tensor = self._reshape_inputs(
-                        [self._fed_back_state(outputs[-1], step, level)]
+                        [self._fed_back_state(clean_state, step, level)]
                         + list(inputs[1:3])
                         + [inputs[3][step]],
                         step
                     )
                 else:
                     input_tensor = self._reshape_inputs(
-                        [self._fed_back_state(outputs[-1], step, level)]
+                        [self._fed_back_state(clean_state, step, level)]
                         + list(inputs[1:]),
                         step
                     )
@@ -765,9 +810,17 @@ class HEALPixUNet(Module):
             # absolute (same split as HEALPixRecUNet).
             combined = self._reshape_outputs(decodings)
             prognostics = combined[:, :, :, : self.input_channels]
-            orig_input = self._reshape_outputs(
-                input_for_residual[:, : self.input_channels * self.input_time_dim]
-            )
+            if self.step_output_frames == self.input_time_dim:
+                # Block stepping: output frame j adds input frame j.
+                orig_input = self._reshape_outputs(
+                    input_for_residual[:, : self.input_channels * self.input_time_dim]
+                )
+            else:
+                # Every output frame adds the latest input frame (t0); broadcast over time.
+                last = self.input_channels * (self.input_time_dim - 1)
+                orig_input = self._reshape_outputs(
+                    input_for_residual[:, last : last + self.input_channels], time_dim=1
+                )
             if self.residual_prediction:
                 # this is a view of combined which already holds [prognostics|diagnostics]
                 prognostics += orig_input
