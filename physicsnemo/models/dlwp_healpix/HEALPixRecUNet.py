@@ -507,7 +507,8 @@ class HEALPixRecUNet(Module):
         # Output layout from decoder: T * output_channels in out_names order.
         # Prognostics use residual prediction; diagnostics stay absolute — parity typing only.
         out_ch = self._compute_output_channels()
-        t_out = 1 if self.is_diagnostic else self.input_time_dim
+        # Frames per step; HEALPixUNet, which shares this layout, sets step_output_frames.
+        t_out = getattr(self, "step_output_frames", 1 if self.is_diagnostic else self.input_time_dim)
         per = self.output_channels
         odd_out_names = odd_prog + odd_diag
         odd_out = []
