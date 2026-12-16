@@ -43,6 +43,7 @@ class BaseCoupler(ABC):
         presteps: int = 0,
         input_time_dim: int = 2,
         output_time_dim: int = 2,
+        step_output_frames: Optional[int] = None,
         input_times: Sequence = [pd.Timedelta("24h"), pd.Timedelta("48h")],
         prepared_coupled_data: bool = True,
         time_first: bool = True,
@@ -66,6 +67,9 @@ class BaseCoupler(ABC):
             number of input times into the model, default 2
         output_time_dim: int, optional
             number of output times for each model step, default 2
+        step_output_frames: int, optional
+            Frames the coupled model emits per step (its ``step_output_frames``); one coupling
+            slot feeds each step. Default None means ``input_time_dim`` (block stepping).
         input_times: Sequence, optional
             sequence of pandas Timedelta objects that indicate which times are to be coupled,
             default [pd.Timedelta("24h"), pd.Timedelta("48h")]
@@ -94,6 +98,7 @@ class BaseCoupler(ABC):
         self.presteps = presteps
         self.input_time_dim = input_time_dim
         self.output_time_dim = output_time_dim
+        self.step_output_frames = input_time_dim if step_output_frames is None else int(step_output_frames)
         self.coupled_integration_dim = self._compute_coupled_integration_dim()
         self.input_times = [pd.Timedelta(t) for t in input_times]
         self.output_channels = len(self.variables) * len(self.input_times)
@@ -142,7 +147,7 @@ class BaseCoupler(ABC):
             )
 
     def _compute_coupled_integration_dim(self):
-        return self.presteps + max(self.output_time_dim // self.input_time_dim, 1)
+        return self.presteps + max(self.output_time_dim // self.step_output_frames, 1)
 
     def _compute_timevar_dim(self):
         return len(self.input_times) * len(self.variables)
@@ -351,6 +356,7 @@ class ConstantCoupler(BaseCoupler):
         presteps: int = 0,
         input_time_dim: int = 2,
         output_time_dim: int = 2,
+        step_output_frames: Optional[int] = None,
         input_times: Sequence = [pd.Timedelta("24h"), pd.Timedelta("48h")],
         prepared_coupled_data=True,
         refresh_period: Optional[str] = None,
@@ -373,6 +379,9 @@ class ConstantCoupler(BaseCoupler):
             number of input times into the model, default 2
         output_time_dim: int, optional
             number of output times for each model step, default 2
+        step_output_frames: int, optional
+            Frames the coupled model emits per step (its ``step_output_frames``); one coupling
+            slot feeds each step. Default None means ``input_time_dim`` (block stepping).
         input_times: Sequence, optional
             sequence of pandas Timedelta objects that indicate which times are to be coupled,
             default [pd.Timedelta("24h"), pd.Timedelta("48h")]
@@ -411,6 +420,7 @@ class ConstantCoupler(BaseCoupler):
             presteps=presteps,
             input_time_dim=input_time_dim,
             output_time_dim=output_time_dim,
+            step_output_frames=step_output_frames,
             input_times=input_times,
             prepared_coupled_data=prepared_coupled_data,
         )
@@ -437,8 +447,9 @@ class ConstantCoupler(BaseCoupler):
         else:
             # Offsets count data steps from each sample's first frame, which is the
             # first prestep input; t0 (the last input time of step 0) lies
-            # ``interval * (input_time_dim * (1 + presteps) - 1)`` steps later.
-            step = self.input_time_dim * interval
+            # ``interval * (input_time_dim * (1 + presteps) - 1)`` steps later. Consecutive
+            # model steps start ``step_output_frames`` frames apart.
+            step = self.step_output_frames * interval
             refresh = self.refresh_period / pd.Timedelta(data_time_step)
             if refresh <= 0 or refresh % step != 0:
                 raise ValueError(
@@ -623,6 +634,7 @@ class TrailingAverageCoupler(BaseCoupler):
         presteps: int = 0,
         input_time_dim: int = 2,
         output_time_dim: int = 2,
+        step_output_frames: Optional[int] = None,
         averaging_window: str = "24h",
         input_times: Sequence = [pd.Timedelta("24h"), pd.Timedelta("48h")],
         prepared_coupled_data=True,
@@ -645,6 +657,9 @@ class TrailingAverageCoupler(BaseCoupler):
             number of input times into the model, default 2
         output_time_dim: int, optional
             number of output times for each model step, default 2
+        step_output_frames: int, optional
+            Frames the coupled model emits per step (its ``step_output_frames``); one coupling
+            slot feeds each step. Default None means ``input_time_dim`` (block stepping).
         averaging_window: str, optional
             period over which coupled data is averaged before sent back to model, default "24h"
         input_times: Sequence, optional
@@ -663,9 +678,13 @@ class TrailingAverageCoupler(BaseCoupler):
             presteps=presteps,
             input_time_dim=input_time_dim,
             output_time_dim=output_time_dim,
+            step_output_frames=step_output_frames,
             input_times=input_times,
             prepared_coupled_data=prepared_coupled_data,
         )
+        if self.step_output_frames != self.input_time_dim:
+            # Its averaging offsets advance one block of input_time_dim frames per step.
+            raise NotImplementedError("TrailingAverageCoupler needs step_output_frames == input_time_dim")
 
         # TrailingAverageCoupler-specific attributes
         self.averaging_window = pd.Timedelta(averaging_window)

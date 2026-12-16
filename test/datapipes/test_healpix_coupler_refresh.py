@@ -191,3 +191,48 @@ def test_refresh_equal_to_a_one_step_window_renews_every_window():
     c = _coupler(output_time_dim=1, refresh_period="6h", batch_size=1)
     c.construct_integrated_couplings(batch={"time": slice(10, 16)}, bsize=1)
     assert _window_values(c, [100, 200, 300]) == [(11, 100), (100, 200), (200, 300)]
+
+
+@pytest.mark.parametrize(
+    "input_time_dim,step_output_frames,rel_t0",
+    [
+        # (t0 - 6 h, t0) -> one frame per step: 8 slots, the day changes at step 4
+        (2, 1, [0] * 4 + [4] * 4),
+        # t0 -> two frames per step: 4 slots, each step covers 12 h
+        (1, 2, [0] * 2 + [4] * 2),
+    ],
+)
+def test_refresh_slots_with_step_output_frames(input_time_dim, step_output_frames, rel_t0):
+    c = ConstantCoupler(
+        dataset=_time_valued_dataset(),
+        batch_size=2,
+        variables=["sst", "sic"],
+        input_times=["0h"],
+        input_time_dim=input_time_dim,
+        output_time_dim=8,
+        step_output_frames=step_output_frames,
+        refresh_period="24h",
+    )
+    c.compute_coupled_indices(interval=1, data_time_step=pd.Timedelta("6h"))
+    c.coupled_channel_indices = [0, 1]
+    assert c.coupled_integration_dim == 8 // step_output_frames
+    start = 10
+    out = c.construct_integrated_couplings(batch={"time": slice(start, start + 20)}, bsize=2)
+    for b in range(2):
+        # Sample b's first frame is start + b, so t0 (the last input frame) is input_time_dim - 1 later.
+        np.testing.assert_array_equal(out[:, b, 0, 0, 0, 0], start + b + input_time_dim - 1 + np.array(rel_t0))
+
+
+def test_trailing_average_rejects_step_output_frames():
+    from physicsnemo.datapipes.healpix.couplers import TrailingAverageCoupler
+
+    with pytest.raises(NotImplementedError):
+        TrailingAverageCoupler(
+            dataset=_time_valued_dataset(),
+            batch_size=1,
+            variables=["sst"],
+            input_times=["6h"],
+            input_time_dim=2,
+            output_time_dim=4,
+            step_output_frames=1,
+        )
