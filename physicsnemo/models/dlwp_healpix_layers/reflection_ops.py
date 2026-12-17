@@ -43,16 +43,25 @@ def bank_sizes(n_channels: int, odd_fraction: float) -> Tuple[int, int]:
     return n_channels - n_odd, n_odd
 
 
-def strip_nested_odd_fraction(config: DictConfig, odd_fraction: float, *, label: str) -> DictConfig:
+def strip_nested_odd_fraction(config: DictConfig | dict, odd_fraction: float, *, label: str) -> DictConfig | dict:
     """Return a config copy without per-block ``odd_fraction``.
 
     ``odd_fraction`` is owned by ``HEALPixRecUNet`` and passed into encoder/decoder.
     If a nested block still sets ``odd_fraction`` and it disagrees with the UNet
     value, raise so misconfiguration is caught early.
+
+    A plain ``dict`` (direct Python construction, as in the tests) comes back as a
+    shallow ``dict`` copy: such configs may hold the block class itself as
+    ``_target_``, which OmegaConf cannot store.
     """
-    cfg = OmegaConf.create(OmegaConf.to_container(config, resolve=True))
-    if OmegaConf.select(cfg, "odd_fraction", default=None) is not None:
-        nested = float(cfg.odd_fraction)
+    if isinstance(config, DictConfig):
+        cfg = OmegaConf.create(OmegaConf.to_container(config, resolve=True))
+        nested = OmegaConf.select(cfg, "odd_fraction", default=None)
+    else:
+        cfg = dict(config)
+        nested = cfg.get("odd_fraction")
+    if nested is not None:
+        nested = float(nested)
         if abs(nested - odd_fraction) > 1e-9:
             raise ValueError(
                 f"{label} sets odd_fraction={nested}, but the UNet uses odd_fraction={odd_fraction}. "
@@ -61,6 +70,17 @@ def strip_nested_odd_fraction(config: DictConfig, odd_fraction: float, *, label:
         cfg = cfg.copy()
         del cfg["odd_fraction"]
     return cfg
+
+
+def config_target(config: DictConfig | dict) -> str:
+    """``_target_`` of a block config as a string, ``""`` when unset.
+
+    Works for ``DictConfig`` and plain ``dict`` configs (whose ``_target_`` may be the
+    class itself); callers only test whether a class name occurs in it.
+    """
+    if isinstance(config, DictConfig):
+        return str(OmegaConf.select(config, "_target_", default=""))
+    return str(config.get("_target_", ""))
 
 
 def split_banks(x: th.Tensor, n_even: int) -> Tuple[th.Tensor, th.Tensor]:
