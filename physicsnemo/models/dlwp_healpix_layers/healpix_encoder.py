@@ -18,12 +18,12 @@ from typing import Sequence
 
 import torch as th
 from hydra.utils import instantiate
-from omegaconf import DictConfig, OmegaConf
+from omegaconf import DictConfig
 from torch.utils.checkpoint import checkpoint
 
 from .healpix_layers import check_for_rng_consumers
 from .healpix_paddings import warn_deprecated_enable_healpixpad
-from .reflection_ops import bank_sizes, strip_nested_odd_fraction
+from .reflection_ops import bank_sizes, config_target, strip_nested_odd_fraction
 
 
 class UNetEncoder(th.nn.Module):
@@ -151,7 +151,7 @@ class UNetEncoder(th.nn.Module):
                 if not per_level_cln[n]:
                     block_config.conditional_layer_norm = None
 
-            target = str(OmegaConf.select(block_config, "_target_", default=""))
+            target = config_target(block_config)
             is_reflection_steerable = "ReflectionSteerable" in target
             conv_extra = {}
             if is_reflection_steerable:
