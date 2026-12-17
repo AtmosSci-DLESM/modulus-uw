@@ -661,3 +661,28 @@ def test_fed_back_state_tiles_truth_over_folded_ensemble_members():
     HEALPixRecUNet._fed_back_state(stub, prev, step=1, level=None)
     assert seen["err"].shape == prev.shape
     assert torch.allclose(seen["err"], torch.ones_like(prev))
+
+
+@pytest.mark.parametrize("kind", ["swap", "spectral"])
+def test_window_noise_shared_by_ensemble_members(kind):
+    """Member-major rows m * B + b get sample b's noise, built from the ensemble-mean error."""
+    if kind == "spectral" and not has_sht:
+        pytest.skip("needs CUDA, cuhpx and earth2grid")
+    M, B = 2, 3
+    if kind == "swap":
+        make, device, side = (lambda n: WindowErrorSwap(CHANNELS, SCALING, n_members=n)), "cpu", 8
+    else:
+        make, device, side = (lambda n: WindowSpectralNoise(CHANNELS, SCALING, nside=NSIDE, n_members=n).to("cuda")), "cuda", NSIDE
+    gen = torch.Generator().manual_seed(0)
+    err = torch.randn(M * B, 12, 1, len(CHANNELS), side, side, generator=gen).to(device)
+    zeros = torch.zeros_like(err)
+    torch.manual_seed(1)
+    noise = make(M)(zeros, err).view(M, B, *err.shape[1:])
+    assert torch.equal(noise[0], noise[1])  # every member of a sample gets the same noise
+    for b in range(1, B):  # samples still differ
+        assert not torch.allclose(noise[0, 0], noise[0, b])
+    torch.manual_seed(1)
+    ref = make(1)(zeros[:B], err.view(M, B, *err.shape[1:]).mean(0))
+    assert torch.allclose(noise[0], ref, atol=1e-6)
+    with pytest.raises(ValueError):
+        make(M)(zeros[:B], err[:B])  # 3 rows cannot hold 2 members per sample

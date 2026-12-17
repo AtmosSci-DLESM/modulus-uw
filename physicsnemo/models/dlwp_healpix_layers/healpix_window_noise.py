@@ -22,10 +22,21 @@ under ``no_grad`` in fp32, and are active in training mode only (the model decid
 global mean (``clamp_keep_mean``): the noise has no degree 0, so this keeps the global mass, water and energy of the noisy
 state equal to the clean state's, which the hard constraints close their budgets against. They hold no state, so a
 CUDA-graph capture sees fresh noise at every replay.
+
+Ensembles (``n_members > 1``): the trainer folds the members of a probabilistic model into the batch member-major (row
+``m * B + b`` is member ``m`` of sample ``b``). The noise of sample ``b`` is then built once, from the ensemble-mean error
+``mean_m(e_{m,b})``, and the same noise is added to every member. With independent noise per member, a fair (CRPS or
+energy) score is minimised when the noise-averaged members reproduce the spread of the truth: the noise becomes a spread
+source the model is paid to pass through, and the incentive to remove it (the restoring pull that window noise gives a
+deterministic model) is lost. Shared noise moves all members off the truth alike and adds no spread, so keeping it is
+penalised. It does not stop the model from learning a wider spread for noisier inputs, which a proper score rewards.
+The ensemble-mean error has somewhat less power than one member's error, between a deterministic model's error and a
+member's. Members must all be on the same rank: with ensemble sharding across ranks the mean would be rank-local.
 """
 
 from __future__ import annotations
 
+import logging
 import math
 import os
 from typing import Mapping, Sequence
@@ -33,6 +44,9 @@ from typing import Mapping, Sequence
 import torch
 
 from physicsnemo.models.dlwp_healpix_layers.healpix_input_noise import clamp_keep_mean, trim_sht_tables
+
+
+logger = logging.getLogger(__name__)
 
 
 def _lower_table(in_channels, scaling, lower_bounds):
@@ -46,9 +60,15 @@ def _lower_table(in_channels, scaling, lower_bounds):
 
 
 class _WindowNoiseBase(torch.nn.Module):
-    def __init__(self, in_channels, scaling, alpha, lower_bounds, keep_clamped_mean=True):
+    def __init__(self, in_channels, scaling, alpha, lower_bounds, keep_clamped_mean=True, n_members=1):
         super().__init__()
         self.keep_clamped_mean = bool(keep_clamped_mean)
+        self.n_members = int(n_members)
+        if self.n_members < 1:
+            raise ValueError(f"n_members must be >= 1, got {n_members}")
+        if self.n_members > 1:
+            # Logged so a run can confirm the setting reached the module (unknown keys are swallowed by ``**_``).
+            logger.info(f"{type(self).__name__}: noise from the ensemble-mean error, shared by n_members={self.n_members}")
         self.in_channels = [str(c) for c in in_channels]
         self.n_channels = len(self.in_channels)
         self.alpha = float(alpha)
@@ -73,8 +93,16 @@ class _WindowNoiseBase(torch.nn.Module):
         return self._forward_impl(state, err)
 
     def _forward_impl(self, state: torch.Tensor, err: torch.Tensor) -> torch.Tensor:
+        M = self.n_members
+        if err.shape[0] % M != 0:
+            raise ValueError(f"batch of {err.shape[0]} rows is not a multiple of n_members={M}")
         with torch.no_grad(), torch.amp.autocast(device_type=state.device.type, enabled=False):
-            noise = self._noise(err.detach().float())
+            err = err.detach().float()
+            if M > 1:  # member-major rows: one noise per sample from the ensemble-mean error, tiled over members
+                err = err.view(M, err.shape[0] // M, *err.shape[1:]).mean(0)
+            noise = self._noise(err)
+            if M > 1:
+                noise = noise.repeat(M, *([1] * (noise.dim() - 1)))
         out = state + noise.to(state.dtype)
         if self._lower is not None:
             if self.keep_clamped_mean:
@@ -93,9 +121,10 @@ class WindowErrorSwap(_WindowNoiseBase):
         alpha: float = 1.0,
         lower_bounds: Mapping[str, float] | None = None,
         keep_clamped_mean: bool = True,
+        n_members: int = 1,
         **_,
     ):
-        super().__init__(in_channels, scaling, alpha, lower_bounds, keep_clamped_mean)
+        super().__init__(in_channels, scaling, alpha, lower_bounds, keep_clamped_mean, n_members)
 
     def _noise(self, err):
         other = torch.roll(err, shifts=1, dims=0)
@@ -119,9 +148,10 @@ class WindowSpectralNoise(_WindowNoiseBase):
         lower_bounds: Mapping[str, float] | None = None,
         alpha_range: Sequence[float] | None = None,
         keep_clamped_mean: bool = True,
+        n_members: int = 1,
         **_,
     ):
-        super().__init__(in_channels, scaling, alpha, lower_bounds, keep_clamped_mean)
+        super().__init__(in_channels, scaling, alpha, lower_bounds, keep_clamped_mean, n_members)
         self.alpha_range = None
         if alpha_range is not None:
             lo, hi = (float(v) for v in alpha_range)
