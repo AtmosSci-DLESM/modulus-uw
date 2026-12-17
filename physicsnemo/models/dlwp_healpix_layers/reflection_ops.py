@@ -22,8 +22,10 @@ from __future__ import annotations
 
 from typing import Optional, Sequence, Tuple
 
+import earth2grid
+import numpy as np
 import torch as th
-from earth2grid.healpix import coordinates as hpx_coordinates
+from earth2grid.healpix import HEALPIX_PAD_XY
 from omegaconf import DictConfig, OmegaConf
 
 # Face permutation used by HEALPixRecUNet.hpx_reflect (N/S swap with equatorial belt fixed).
@@ -125,17 +127,16 @@ def hpx_reflect_typed(
 
 
 def compute_sin_lat_faces(nside: int, device=None, dtype=th.float32) -> th.Tensor:
-    """Return ``sin(lat)`` on HEALPix faces as ``[12, 1, nside, nside]`` (PAD_XY layout)."""
-    x = (th.arange(nside, dtype=th.float32) + 0.5) / nside
-    y = (th.arange(nside, dtype=th.float32) + 0.5) / nside
-    xx, yy = th.meshgrid(x, y, indexing="ij")
-    faces = []
-    for f in range(12):
-        ff = th.full_like(xx, f, dtype=th.long)
-        xs, ys = hpx_coordinates.face_to_global(xx, yy, ff)
-        _lon, lat_deg = hpx_coordinates.global_to_angular(xs, ys)
-        faces.append(th.sin(th.deg2rad(lat_deg)))
-    sin_lat = th.stack(faces, dim=0).unsqueeze(1)  # [12, 1, H, W]
+    """Return ``sin(lat)`` on HEALPix faces as ``[12, 1, nside, nside]`` in ``HEALPIX_PAD_XY`` layout.
+
+    Latitudes come from earth2grid's ``HEALPIX_PAD_XY`` grid, the pixel order of the training stores
+    and of the SHT reorder in ``healpix_loss``, so the gate sees each pixel's own latitude.
+    """
+    level = int(nside).bit_length() - 1
+    if 1 << level != int(nside):
+        raise ValueError(f"nside must be a power of 2, got {nside}")
+    lat = np.asarray(earth2grid.healpix.Grid(level=level, pixel_order=HEALPIX_PAD_XY).lat, dtype=np.float64)
+    sin_lat = th.from_numpy(np.sin(np.deg2rad(lat))).reshape(12, 1, nside, nside)
     return sin_lat.to(device=device, dtype=dtype)
 
 
