@@ -18,13 +18,13 @@ from typing import Sequence
 
 import torch as th
 from hydra.utils import instantiate
-from omegaconf import DictConfig, OmegaConf
+from omegaconf import DictConfig
 
 from torch.utils.checkpoint import checkpoint
 
 from .healpix_layers import check_for_rng_consumers
 from .healpix_paddings import warn_deprecated_enable_healpixpad
-from .reflection_ops import bank_sizes, strip_nested_odd_fraction
+from .reflection_ops import bank_sizes, config_target, strip_nested_odd_fraction
 from .reflection_steerable_blocks import parity_skip_concat
 
 
@@ -136,7 +136,7 @@ class UNetDecoder(th.nn.Module):
                     up_sampling_block, self.odd_fraction, label="decoder.up_sampling_block"
                 )
                 up_extra = {}
-                up_target = str(OmegaConf.select(up_config, "_target_", default=""))
+                up_target = config_target(up_config)
                 if "ReflectionSteerable" in up_target:
                     up_extra["odd_fraction"] = self.odd_fraction
                 up_sample_module = instantiate(
@@ -162,7 +162,7 @@ class UNetDecoder(th.nn.Module):
                 if not per_level_cln[n]:
                     block_config.conditional_layer_norm = None
 
-            target = str(OmegaConf.select(block_config, "_target_", default=""))
+            target = config_target(block_config)
             is_reflection_steerable = "ReflectionSteerable" in target
             conv_extra = {}
             if is_reflection_steerable:
@@ -195,7 +195,7 @@ class UNetDecoder(th.nn.Module):
                     recurrent_block, self.odd_fraction, label="decoder.recurrent_block"
                 )
                 rec_extra = {}
-                rec_target = str(OmegaConf.select(rec_config, "_target_", default=""))
+                rec_target = config_target(rec_config)
                 if "ReflectionSteerable" in rec_target:
                     rec_extra["odd_fraction"] = self.odd_fraction
                 rec_module = instantiate(
@@ -236,7 +236,7 @@ class UNetDecoder(th.nn.Module):
             output_layer, self.odd_fraction, label="decoder.output_layer"
         )
         out_extra = {}
-        out_target = str(OmegaConf.select(out_config, "_target_", default=""))
+        out_target = config_target(out_config)
         if "ReflectionSteerable" in out_target:
             out_extra["odd_fraction"] = self.odd_fraction
             if structural_output_even is not None:
@@ -255,9 +255,7 @@ class UNetDecoder(th.nn.Module):
             **out_extra,
         )
         # Detect ReflectionSteerable Hydra targets (vs baseline SymmetricConvNeXt blocks).
-        self.reflection_steerable = "ReflectionSteerable" in str(
-            OmegaConf.select(conv_block, "_target_", default="")
-        )
+        self.reflection_steerable = "ReflectionSteerable" in config_target(conv_block)
 
     def _forward_layer_pass(
         self,
