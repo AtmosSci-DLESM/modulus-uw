@@ -82,7 +82,7 @@ def test_histogram(device, input_shape, rtol: float = 1e-3, atol: float = 1e-3):
     end = torch.ones(input_shape, device=device)
     lin = hist.linspace(start, end, 10)
     assert lin.shape[0] == 11
-    l_np = np.linspace(start.cpu(), end.cpu(), 11)
+    l_np = np.linspace(start.cpu().numpy(), end.cpu().numpy(), 11)
     assert torch.allclose(
         lin,
         torch.from_numpy(l_np).to(device),

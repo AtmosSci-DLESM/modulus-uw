@@ -1189,6 +1189,7 @@ class MaxPool(th.nn.Module):
         compile_padding: bool = False,
         nside: int | None = None,
         enable_healpixpad: bool | None = None,
+        in_channels: int | None = None,
     ):
         """
         Parameters
@@ -1209,6 +1210,10 @@ class MaxPool(th.nn.Module):
             ``"isolatitude"``, otherwise ignored. Default ``None``.
         enable_healpixpad: bool, optional
             Deprecated; see ``hpx_padding_mode`` (legacy mapping when mode omitted).
+        in_channels: int, optional
+            Not used. ``UNetEncoder`` passes ``in_channels`` to every down-sampling
+            block (``DealiasedDownsample`` needs it), so it is accepted here too. It is
+            last so positional calls keep their meaning.
         """
         super().__init__()
         hpx_padding_mode = warn_deprecated_enable_healpixpad(enable_healpixpad, hpx_padding_mode)
