@@ -567,21 +567,15 @@ def test_DealiasedDownsample_reflection_equivariant_zonally_uniform_stays_even(
     zero ring spread after strided blur — only that a zonally uniform cos(lat)
     input (even under ρ) remains even under ρ at the coarser grid.
     """
-    from earth2grid.healpix import coordinates as hpx_coordinates
     from physicsnemo.models.dlwp_healpix_layers import DealiasedDownsample
-    from physicsnemo.models.dlwp_healpix_layers.reflection_ops import hpx_spatial_reflect
+    from physicsnemo.models.dlwp_healpix_layers.reflection_ops import (
+        compute_sin_lat_faces,
+        hpx_spatial_reflect,
+    )
 
     channels = 1
     nside = 16
-    x_coords = (torch.arange(nside, dtype=torch.float32) + 0.5) / nside
-    xx, yy = torch.meshgrid(x_coords, x_coords, indexing="ij")
-    faces = []
-    for f in range(12):
-        ff = torch.full_like(xx, f, dtype=torch.long)
-        xs, ys = hpx_coordinates.face_to_global(xx, yy, ff)
-        _lon, lat_deg = hpx_coordinates.global_to_angular(xs, ys)
-        faces.append(torch.cos(torch.deg2rad(lat_deg)))
-    field = torch.stack(faces, dim=0).unsqueeze(1).to(device)
+    field = torch.sqrt(1 - compute_sin_lat_faces(nside) ** 2).to(device)  # cos(lat)
     # Input is zonally uniform and even under ρ.
     assert torch.allclose(field, hpx_spatial_reflect(field), atol=1e-5, rtol=1e-4)
 
