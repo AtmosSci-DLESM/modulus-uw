@@ -876,10 +876,17 @@ def test_GlobalEnergyScoreLoss_two_member_fast_matches_pairwise(device):
     diff_to_target = torch.linalg.vector_norm(
         pred_flat - tar_flat.unsqueeze(0), dim=-1
     )
-    explicit = loss_fn.averaging_coeff * (
-        diff_to_target.sum(dim=0)
+    # General pairwise form: averaging_coeff * sum over ordered pairs i != j of
+    # (||x_i - y|| + ||x_j - y|| - eps * ||x_i - x_j||). For n=2 both (0, 1) and
+    # (1, 0) contribute, which is the factor 2 in the collapsed fast path.
+    explicit = loss_fn.averaging_coeff * sum(
+        diff_to_target[i]
+        + diff_to_target[j]
         - loss_fn.coeff_eps
-        * torch.linalg.vector_norm(pred_flat[0] - pred_flat[1], dim=-1)
+        * torch.linalg.vector_norm(pred_flat[i] - pred_flat[j], dim=-1)
+        for i in range(n_members)
+        for j in range(n_members)
+        if i != j
     ).mean()
 
     assert torch.isclose(fast, explicit, rtol=1e-5, atol=1e-5)
@@ -924,7 +931,7 @@ def test_WeightedCompositeLoss_weighted_sum(device):
         weights=weights,
         n_members=n_members,
         patch_size=3,
-        use_earth2grid_padding=False,
+        hpx_padding_mode="karlbauer",
         enable_nhwc=False,
     )
     ges = GlobalEnergyScoreLoss(weights=weights, n_members=n_members)
