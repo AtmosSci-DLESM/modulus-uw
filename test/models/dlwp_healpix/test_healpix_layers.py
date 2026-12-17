@@ -199,9 +199,12 @@ def test_HEALPixLayer_initialization(padding_mode, multiplier, pytestconfig):
         HEALPixLayer,
     )
 
+    # MulX has no kernel_size, so HEALPixLayer assumes 3 and adds a 1-cell halo;
+    # isolatitude padding needs nside for that halo (the other modes ignore it).
     layer = HEALPixLayer(
         layer=MulX,
         hpx_padding_mode=padding_mode,
+        nside=16,
         multiplier=multiplier,
     )
     assert isinstance(layer, HEALPixLayer)
@@ -218,8 +221,6 @@ def test_HEALPixLayer_forward(padding_mode, device, multiplier, pytestconfig):
         HEALPixLayer,
     )
 
-    layer = HEALPixLayer(layer=MulX, multiplier=multiplier)
-
     kernel_size = 3
     dilation = 2
     in_channels = 4
@@ -228,9 +229,21 @@ def test_HEALPixLayer_forward(padding_mode, device, multiplier, pytestconfig):
     tensor_size = torch.randint(low=16, high=64, size=(1,)).tolist()
     tensor_size = [24, in_channels, *tensor_size, *tensor_size]
     invar = torch.rand(tensor_size, device=device)
+
+    # A wrapped layer without kernel_size is treated as kernel 3: HEALPixLayer pads
+    # a 1-cell halo from the neighbouring faces before calling it. Layers such as
+    # SmoothedInterpolate rely on that halo, so MulX sees an (H+2, W+2) face and
+    # its interior is the plain product.
+    layer = HEALPixLayer(
+        layer=MulX,
+        hpx_padding_mode=padding_mode,
+        nside=tensor_size[-1],
+        multiplier=multiplier,
+    )
     outvar = layer(invar)
 
-    assert common.compare_output(outvar, invar * multiplier)
+    assert outvar.shape[-2:] == (tensor_size[-2] + 2, tensor_size[-1] + 2)
+    assert common.compare_output(outvar[..., 1:-1, 1:-1], invar * multiplier)
 
     if padding_mode == "earth2grid" and (
         device != "cuda:0" or not torch.cuda.is_available()
