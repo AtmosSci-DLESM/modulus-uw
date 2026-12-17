@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import numpy as np
+import pytest
 import torch as th
 
 from physicsnemo.models.dlwp_healpix_layers.healpix_blocks import (
@@ -87,6 +89,26 @@ def test_parity_split_activation_requires_tanh_by_default():
     ParitySplitActivation(
         8, 0.25, CappedGELU(cap_value=10), Tanh(), unified=False, allow_non_tanh=True
     )
+
+
+@pytest.mark.parametrize("nside", [8, 64])
+def test_sin_lat_matches_ring_order_latitudes(nside):
+    """sin_lat sits on the PAD_XY pixels the SHT reorder in healpix_loss maps to RING order.
+
+    Pixel latitude is checked through the RING grid, where it is a closed-form function of
+    the ring index, so a face-internal flip or transpose of the layout fails here (it would
+    still be odd under rho).
+    """
+    import earth2grid
+    from earth2grid.healpix import HEALPIX_PAD_XY, PixelOrder
+
+    level = int(np.log2(nside))
+    src = earth2grid.healpix.Grid(level=level, pixel_order=HEALPIX_PAD_XY)
+    ring = earth2grid.healpix.Grid(level=level, pixel_order=PixelOrder.RING)
+    to_ring = earth2grid.get_regridder(src, ring).to(th.float64)
+    s_ring = to_ring(compute_sin_lat_faces(nside, dtype=th.float64).reshape(1, -1))[0]
+    lat_ring = th.as_tensor(np.asarray(ring.lat), dtype=th.float64)
+    th.testing.assert_close(s_ring, th.sin(th.deg2rad(lat_ring)), atol=1e-6, rtol=0)
 
 
 def test_sin_lat_is_odd_under_rho():
