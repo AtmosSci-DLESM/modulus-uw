@@ -372,6 +372,13 @@ class HEALPixRecUNet(Module):
 
     def bind_train_targets(self, target: th.Tensor) -> None:
         """Training truth ``[B, F, T, C, H, W]`` (normalized), read by ``window_noise``; bind a static tensor for graph capture."""
+        if getattr(self.window_noise, "source", "own") == "other_sample" and target.shape[2] - 1 >= target.shape[0]:
+            # Noise borrowed from sample b - 1 chains back one sample per noisy step; with T - 1 >= B it reaches sample
+            # b's own members again within the window (healpix_window_noise.py).
+            raise ValueError(
+                f"window_noise source='other_sample' needs fewer noisy steps ({target.shape[2] - 1}) than samples per "
+                f"rank ({target.shape[0]})"
+            )
         self._train_target = target
 
     def _fed_back_state(self, prev_out: th.Tensor, step: int, level) -> th.Tensor:
