@@ -32,6 +32,17 @@ deterministic model) is lost. Shared noise moves all members off the truth alike
 penalised. It does not stop the model from learning a wider spread for noisier inputs, which a proper score rewards.
 The ensemble-mean error has somewhat less power than one member's error, between a deterministic model's error and a
 member's. Members must all be on the same rank: with ensemble sharding across ranks the mean would be rank-local.
+
+Shared noise from the sample's own ensemble-mean error can still be gamed: it carries the sample's own members and truth,
+so the noisy inputs of the members can straddle the truth, and a fair score with two members rewards passing that
+through. ``source="other_sample"`` (``WindowSpectralNoise``) builds the noise of sample ``b`` from the (ensemble-mean)
+error of sample ``b - 1`` of the same local batch at the same step instead. After the random phase rotation, the noise
+of the model's own error keeps only its power per ``(l, m)`` anyway, and another sample's error at the same step has the
+same statistics, but it carries nothing about sample ``b``'s members or truth: the members stay conditionally independent
+given the noisy input, the score stays proper, and its minimiser is the restoring map ``E[y | x_noisy]`` a deterministic
+model learns from window noise. Borrowed errors chain through the window (step ``k``'s error of sample ``b - 1`` already
+holds noise borrowed from ``b - 2``), so the number of noisy steps must stay below the samples per rank or the chain
+wraps back to ``b``; the model checks this when the training truth is bound.
 """
 
 from __future__ import annotations
@@ -60,8 +71,15 @@ def _lower_table(in_channels, scaling, lower_bounds):
 
 
 class _WindowNoiseBase(torch.nn.Module):
-    def __init__(self, in_channels, scaling, alpha, lower_bounds, keep_clamped_mean=True, n_members=1):
+    SOURCES = ("own", "other_sample")
+
+    def __init__(self, in_channels, scaling, alpha, lower_bounds, keep_clamped_mean=True, n_members=1, source="own"):
         super().__init__()
+        if source not in self.SOURCES:
+            raise ValueError(f"source must be one of {self.SOURCES}, got {source!r}")
+        self.source = source
+        if source != "own":
+            logger.info(f"{type(self).__name__}: noise source={source}")
         self.keep_clamped_mean = bool(keep_clamped_mean)
         self.n_members = int(n_members)
         if self.n_members < 1:
@@ -100,6 +118,8 @@ class _WindowNoiseBase(torch.nn.Module):
             err = err.detach().float()
             if M > 1:  # member-major rows: one noise per sample from the ensemble-mean error, tiled over members
                 err = err.view(M, err.shape[0] // M, *err.shape[1:]).mean(0)
+            if self.source == "other_sample":  # sample b takes sample b - 1's error (see module doc)
+                err = torch.roll(err, shifts=1, dims=0)
             noise = self._noise(err)
             if M > 1:
                 noise = noise.repeat(M, *([1] * (noise.dim() - 1)))
@@ -136,6 +156,7 @@ class WindowSpectralNoise(_WindowNoiseBase):
     """Noise = ``alpha`` times the previous-step error with one common random phase rotation per ``(l, m)`` (see module doc).
 
     ``alpha_range = (lo, hi)`` replaces the fixed ``alpha`` with a fresh ``U(lo, hi)`` draw per sample at every call.
+    ``source="other_sample"`` builds sample ``b``'s noise from sample ``b - 1``'s error (module doc).
     """
 
     def __init__(
@@ -149,9 +170,10 @@ class WindowSpectralNoise(_WindowNoiseBase):
         alpha_range: Sequence[float] | None = None,
         keep_clamped_mean: bool = True,
         n_members: int = 1,
+        source: str = "own",
         **_,
     ):
-        super().__init__(in_channels, scaling, alpha, lower_bounds, keep_clamped_mean, n_members)
+        super().__init__(in_channels, scaling, alpha, lower_bounds, keep_clamped_mean, n_members, source)
         self.alpha_range = None
         if alpha_range is not None:
             lo, hi = (float(v) for v in alpha_range)

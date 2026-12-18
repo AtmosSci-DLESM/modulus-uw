@@ -686,3 +686,39 @@ def test_window_noise_shared_by_ensemble_members(kind):
     assert torch.allclose(noise[0], ref, atol=1e-6)
     with pytest.raises(ValueError):
         make(M)(zeros[:B], err[:B])  # 3 rows cannot hold 2 members per sample
+
+
+@requires_sht
+def test_window_noise_other_sample_source():
+    """source='other_sample': sample b's shared noise is the own-source noise of sample b - 1's ensemble-mean error."""
+    M, B = 2, 3
+    make = lambda n, src: WindowSpectralNoise(CHANNELS, SCALING, nside=NSIDE, n_members=n, source=src).to("cuda")
+    gen = torch.Generator().manual_seed(0)
+    err = torch.randn(M * B, 12, 1, len(CHANNELS), NSIDE, NSIDE, generator=gen).to("cuda")
+    zeros = torch.zeros_like(err)
+    torch.manual_seed(1)
+    noise = make(M, "other_sample")(zeros, err).view(M, B, *err.shape[1:])
+    assert torch.equal(noise[0], noise[1])  # members still share their sample's noise
+    torch.manual_seed(1)
+    mean_err = err.view(M, B, *err.shape[1:]).mean(0)
+    ref = make(1, "own")(zeros[:B], torch.roll(mean_err, shifts=1, dims=0))
+    assert torch.allclose(noise[0], ref, atol=1e-6)
+    torch.manual_seed(1)
+    own = make(M, "own")(zeros, err).view(M, B, *err.shape[1:])
+    assert not torch.allclose(own[0], noise[0])
+    with pytest.raises(ValueError):
+        make(M, "neighbour")
+
+
+def test_other_sample_guard_on_bind():
+    """Noisy steps (T - 1) must stay below the samples per rank, or borrowed noise wraps back to the sample itself."""
+
+    class Src:
+        source = "other_sample"
+
+    stub = type("Stub", (), {"window_noise": Src(), "_train_target": None})()
+    HEALPixRecUNet.bind_train_targets(stub, torch.zeros(4, 12, 4, 2, 2, 2))  # 3 noisy steps < 4 samples
+    with pytest.raises(ValueError):
+        HEALPixRecUNet.bind_train_targets(stub, torch.zeros(3, 12, 4, 2, 2, 2))
+    stub.window_noise.source = "own"
+    HEALPixRecUNet.bind_train_targets(stub, torch.zeros(1, 12, 4, 2, 2, 2))
