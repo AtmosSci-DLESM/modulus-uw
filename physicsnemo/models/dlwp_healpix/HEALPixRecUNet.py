@@ -136,10 +136,10 @@ class HEALPixRecUNet(Module):
             and ``True`` to ``earth2grid`` (legacy configs). Prefer ``hpx_padding_mode``.
         compile_step_break: bool, optional
             If True, ``torch.compile`` traces each integration step as its own graph (a dynamo graph break at the
-            start of every step after the first). One graph over the whole rollout window keeps far more memory
-            in its compiled backward than per-step graphs: the 4-step PES v2 model at 16 rows per GPU runs out of
-            memory on an 80 GB GPU as one graph, even with ``activation_memory_budget=0``, and needs about 43 GiB
-            per step graph. Eager results are unchanged. Default False.
+            start of every step after the first). One graph over a whole multi-step training window can need far
+            more memory than per-step graphs: a 4-step probabilistic RecUNet at 16 rows per GPU runs out of memory
+            on an 80 GB GPU as one graph, even with ``torch._functorch.config.activation_memory_budget=0``, and fits
+            in about 49 GiB per-step at a budget of 0.1. Eager results are unchanged. Default False.
         """
         super().__init__()
         hpx_padding_mode = warn_deprecated_enable_healpixpad(enable_healpixpad, hpx_padding_mode)
