@@ -14,6 +14,9 @@ import torch
 from hydra.utils import instantiate
 from omegaconf import OmegaConf
 
+from .healpix_blocks import SmoothedInterpolate
+from .healpix_layers import HEALPixLayer
+
 
 def _cfg_int(cfg, key: str, default: int) -> int:
     if OmegaConf.is_config(cfg):
@@ -171,3 +174,51 @@ class InputSkipTruncateConstraint(torch.nn.Module):
             updated = filtered + (pred_sel - orig_sel)
             out = self._replace(prediction, self._pred_index, updated)
         return out.to(dtype=orig_dtype)
+
+
+class SmoothedInterpolateFaces(torch.nn.Module):
+    """Parameter-free upsample: ``SmoothedInterpolateConv`` without its conv.
+
+    Pads each face by one cell, interpolates, applies the four-point smoother
+    that keeps zonally uniform signals uniform, and trims the halo: the first
+    stage of ``SmoothedInterpolateConv``. The truncate constraint uses it to
+    round-trip the skip through the same resample as a UNet built with
+    ``SmoothedInterpolateConv``, with nothing learned. The smoother weights are
+    nonnegative, so a nonnegative field stays nonnegative.
+    """
+
+    def __init__(
+        self,
+        in_channels: int = 3,
+        out_channels: int | None = None,
+        scale_factor: int = 2,
+        mode: str = "nearest",
+        nside: int = 64,
+        enable_nhwc: bool = False,
+        hpx_padding_mode: str = "isolatitude",
+        compile_padding: bool = False,
+    ):
+        super().__init__()
+        # out_channels is accepted because the truncate constraint passes it to
+        # every upsample; without a conv the channel count cannot change.
+        if out_channels is not None and int(out_channels) != int(in_channels):
+            raise ValueError(
+                f"out_channels ({out_channels}) must equal in_channels ({in_channels}): "
+                "the smoothed interpolation has no conv to change the channel count"
+            )
+        self.block = HEALPixLayer(
+            layer=SmoothedInterpolate,
+            in_channels=in_channels,
+            scale_factor=scale_factor,
+            mode=mode,
+            # The one-cell halo becomes two cells after a 2x upsample: the
+            # unpadded 3x3 smoother uses one and the trim removes the other.
+            trim_size=1,
+            enable_nhwc=enable_nhwc,
+            hpx_padding_mode=hpx_padding_mode,
+            compile_padding=compile_padding,
+            nside=nside,
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.block(x)
