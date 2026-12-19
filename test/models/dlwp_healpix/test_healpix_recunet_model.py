@@ -475,3 +475,46 @@ def test_HEALPixRecUNet_forward(
 
     del model, inputs
     torch.cuda.empty_cache()
+
+
+@import_or_fail("omegaconf")
+def test_HEALPixRecUNet_compile_step_break(
+    encoder_dict, decoder_dict, test_data, insolation_data, constant_data, pytestconfig
+):
+    """compile_step_break splits the compiled rollout per step and leaves eager results unchanged."""
+    in_channels, out_channels, n_constants, size, batch_size = 2, 2, 2, 16, 2
+    input_time_dim, output_time_dim = 2, 6
+    fix_random_seeds(seed=42)
+    inputs = [
+        test_data(batch_size=batch_size, time_dim=2 * input_time_dim, channels=in_channels, img_size=size),
+        insolation_data(batch_size=batch_size, time_dim=2 * output_time_dim, img_size=size),
+        constant_data(channels=n_constants, img_size=size),
+    ]
+
+    def build(flag):
+        return HEALPixRecUNet(
+            encoder=encoder_dict,
+            decoder=decoder_dict,
+            input_channels=in_channels,
+            output_channels=out_channels,
+            n_constants=n_constants,
+            decoder_input_channels=1,
+            input_time_dim=input_time_dim,
+            output_time_dim=output_time_dim,
+            enable_healpixpad=True,
+            delta_time="6h",
+            reset_cycle="6h",
+            compile_step_break=flag,
+        )
+
+    plain, split = build(False), build(True)
+    split.load_state_dict(plain.state_dict())
+    assert torch.equal(plain(inputs), split(inputs))
+
+    torch._dynamo.reset()
+    n_plain = torch._dynamo.explain(plain)(inputs).graph_break_count
+    torch._dynamo.reset()
+    n_split = torch._dynamo.explain(split)(inputs).graph_break_count
+    # the whole rollout is one graph by default; the flag breaks it at every step after the first
+    assert n_plain == 0
+    assert n_split >= split.integration_steps - 1

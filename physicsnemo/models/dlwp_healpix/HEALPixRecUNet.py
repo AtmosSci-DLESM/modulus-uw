@@ -79,6 +79,7 @@ class HEALPixRecUNet(Module):
         compile_padding: bool = False,
         nside: Sequence[int] = (64, 32, 16),
         enable_healpixpad: bool | None = None,
+        compile_step_break: bool = False,
     ):
         """
         Parameters
@@ -147,10 +148,17 @@ class HEALPixRecUNet(Module):
         enable_healpixpad: bool, optional
             Deprecated. When ``hpx_padding_mode`` is omitted, ``False`` maps to ``karlbauer``
             and ``True`` to ``earth2grid`` (legacy configs). Prefer ``hpx_padding_mode``.
+        compile_step_break: bool, optional
+            If True, ``torch.compile`` traces each integration step as its own graph (a dynamo graph break at the
+            start of every step after the first). One graph over the whole rollout window keeps far more memory
+            in its compiled backward than per-step graphs: the 4-step PES v2 model at 16 rows per GPU runs out of
+            memory on an 80 GB GPU as one graph, even with ``activation_memory_budget=0``, and needs about 43 GiB
+            per step graph. Eager results are unchanged. Default False.
         """
         super().__init__()
         hpx_padding_mode = warn_deprecated_enable_healpixpad(enable_healpixpad, hpx_padding_mode)
         self.channel_dim = 2  # Now 2 with [B, F, T*C, H, W]. Was 1 in old data format with [B, T*C, F, H, W]
+        self.compile_step_break = compile_step_break
 
         self.input_channels = input_channels
 
@@ -551,6 +559,8 @@ class HEALPixRecUNet(Module):
         inputs = [self._perturb_state(inputs[0], level)] + list(inputs[1:])
         for step in range(self.integration_steps):
             # th.cuda.nvtx.range_push(f"Integration step: {step}")
+            if self.compile_step_break and step > 0:
+                th._dynamo.graph_break()
             # (Re-)initialize recurrent hidden states
             if (step * (self.delta_t * self.input_time_dim)) % self.reset_cycle == 0:
                 if conditions_cln is not None:
